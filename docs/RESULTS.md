@@ -2,7 +2,7 @@
 
 **Setup.** 8x NVIDIA DGX Spark (GB10, sm_121, 128 GB LPDDR5x shared by CPU and GPU, per node), one rank per node. Each node has a
 ConnectX-7 with two 200G RoCEv2 ports, and all 8 are on one switch. NCCL 2.31.2 on the host. TP8, `--parallel 1`
-(single stream), 64K context (66,048-token cache), attention weights FP8 on load (`TF_HY4_FP8=1`), routed and shared
+(single stream), 64K context (66,048-token cache; section 12 uses 128K), attention weights FP8 on load (`TF_HY4_FP8=1`), routed and shared
 experts ModelOpt NVFP4, drafter BF16.
 
 **Method.** `scripts/bench.py` (driven by `scripts/trial.sh`), temperature 0:
@@ -201,3 +201,27 @@ At idle while serving stack5, every node had 33-34 GiB available.
 | `test_glue` | PASS: 477 checks |
 | `test_roce_fast` | 1,540 checks passed, 0 failed |
 | `test_head_fp8` | edge cases PASS; argmax agreement vs BF16 126/128 (98.4%) |
+
+## 12. Long context (128K, prefill scratch fix)
+
+The first 128K launch ran the stack5 binary unchanged. A 118K-token prompt drove every node to 7-9 GiB available,
+and the guard stopped the cluster. The cause was the step scratch arena (`Model.take`): it only walks forward and
+never frees blocks, while the indexer's score rows grow 16 MiB per 2,048-row prompt pass. So each pass stranded the
+blocks before it, and waste grew with the square of the prompt length (~7 GiB at 60K, which is the slow drift in the
+soaks above, and ~27 GiB at 118K). New blocks are now at least twice the largest. After the same 118K prompt, the
+arena held 4 blocks (256 MiB + 512 MiB + 1 GiB + 2 GiB = 3.75 GiB).
+
+Test (`--context 131072`, recommended switches): a ~118K-token prompt of random filler with three facts planted at
+10%, 50% and 90% depth, then two follow-up turns in the same conversation.
+
+| measure | result |
+|---|---|
+| GPU memory per node after load | 67.64 GiB (61.82 GiB at 64K: ~95 KB per token) |
+| cold prefill, 118,064 tokens | 139.7 s (845 tok/s) |
+| needle recall | 3/3 |
+| follow-up turn, 118,104-token prompt | 118,078 tokens reused, 0.20 s to first token |
+| decode at 118K depth | prose 25.3, code 41.5 tok/s |
+| MemAvailable after the run, every node | 41-42 GiB |
+| short-prompt bench afterwards | quality 6/6; code 55.0, prose 34.5, json 56.4, think 54.9 tok/s (one run each) |
+
+Not yet soaked at 128K.

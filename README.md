@@ -31,6 +31,9 @@ tok/s comes from rank 0's own log and excludes prefill.
 - **Cold prefill:** 1,254 tok/s at 8K tokens. At 60K tokens, about 1,100 tok/s once warm (54.4-54.6 s); the first
   60K request after startup took ~72 s.
 - **Quality:** 6/6 on the bench's factual checks, on every build.
+- **Long context (128K):** a 118K-token prompt took 140 s cold (845 tok/s) and recalled 3/3 facts planted at 10%, 50%
+  and 90% depth. Follow-up turns reuse the cached prefix (0.2 s to first token). With 118K already in context,
+  decode runs at prose 25.3 / code 41.5 tok/s. Short-prompt speeds and quality are unchanged at 128K.
 - **30-minute mixed soak:** 147 requests (code, prose, tool calls, thinking, plus a 60K prompt every 10 minutes),
   **0 errors**. Lowest MemAvailable on any node was 32 GiB, and the guard raised no alerts. Live averages: code 57.8,
   prose 35.1, tool 73.0, think 47.1 tok/s.
@@ -51,6 +54,7 @@ does is in [docs/CHANGES.md](docs/CHANGES.md).
 | + drafter sharding, FP8 drafter MLPs | 51.1 | 29.2 | 50.7 | 44.8 | 81.0 / 60.1 | |
 | + decode glue kernels | 55.6 | 32.7 | 54.0 | 44.9 | 78.8 / 57.1 | 1,254 / 1,043 |
 | **+ faster RoCE all-gathers (final)** | **57.4** | **34.2** | **56.1** | **46.1** | **76.2 / 54.7** | (unchanged) |
+| + prefill scratch fix, 128K context (one bench run, same decode path) | 55.0 | 34.5 | 56.4 | 54.9 | | 118K: 845 |
 
 A one-token step (drafting off) went from 67.4 ms to 49.5 ms.
 
@@ -172,7 +176,7 @@ scripts/stop.sh             # STOP EVERYTHING
 - Use a different binary or switch set: `HY4_BIN=tensorfold-native-x HY4_ENV="TF_HY4_... HY4_MODEL=/path" scripts/start.sh`.
   `HY4_ENV=""` gives plain upstream + 0001 behaviour (plus the always-on changes); point `HY4_MODEL` at
   `$HY4_EP_MODEL` for that.
-- Benchmarks: `python3 scripts/bench.py all`, `python3 scripts/soak.py 1800`, and
+- Benchmarks: `python3 scripts/bench.py all`, `python3 scripts/longctx.py 118000`, `python3 scripts/soak.py 1800`, and
   `scripts/trial.sh <label> <binary> "<switches>"` for a full restart + quality + speed A/B.
 
 ### Memory and safety
@@ -186,8 +190,11 @@ independent guards, and both are always on:
 | `localguard.sh` | every node, next to its rank; needs no network | MemAvailable < `LOCAL_FLOOR_GIB` (6) | kills the local rank |
 | `guard.sh` | hub | any node < `GUARD_FLOOR_GIB` (8) GiB; a rank died while others live (3 checks); a node missed 3 checks | runs `stop.sh` on all nodes |
 
-Serving at 64K context, each node holds ~62 GiB of weights and had 33-34 GiB available at idle (32 GiB minimum during
-the soak). TensorFold keeps `RESERVE_GIB` (12) unallocated. Do not build, convert or run harnesses on a node that is
+At 128K context (`HY4_CONTEXT=131072`), each node holds ~67.6 GiB on the GPU: ~62 GiB of weights plus the attention
+cache, which costs about 95 KB per token on every node. After a 118K-token prompt every node still had 41-42 GiB
+available. Before the prefill scratch fix (see [docs/CHANGES.md](docs/CHANGES.md)), scratch memory grew with the
+square of the prompt length: ~7 GiB at 60K, and a 118K prompt drove nodes to 7 GiB free and tripped the guard.
+At 64K the soak's minimum was 32 GiB. TensorFold keeps `RESERVE_GIB` (12) unallocated. Do not build, convert or run harnesses on a node that is
 serving unless you have checked its headroom.
 
 ## Environment switches
@@ -242,6 +249,9 @@ Script-level variables, passed through `HY4_ENV`:
   even with `libtfgrammar` built (`scripts/build.sh --grammar`). `tool_choice: "auto"` works; the soak ran tool calls
   that way. This comes from reading the engine source, not from a run on the final build.
 - **Text only:** image parts are refused (the Hy4 vision tower has no native kernels in TensorFold).
+- **Long context costs decode speed and time.** At 118K tokens of context, decode is about a quarter slower (prose
+  25.3, code 41.5 tok/s), and a cold 118K prompt takes ~140 s. 128K was checked with the long-context test and the
+  bench, but not with a 30-minute soak. Above 128K was not tried.
 - **Single stream** (`--parallel 1`). The one-token path (`--no-drafts`) is not CUDA-graphed.
 - **Prefill** reaches ~1,250 tok/s at 8K, but 60K stays near 1,100 tok/s: the later chunks are dominated by attention.
 - Tested only on the hardware above. The scripts assume one switch-connected 8-node cluster and a hub that reaches

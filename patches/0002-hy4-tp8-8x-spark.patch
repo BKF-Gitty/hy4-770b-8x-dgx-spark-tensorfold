@@ -16,7 +16,7 @@ All new behaviour is behind TF_HY4_* environment switches (default off), except 
 listed in docs/CHANGES.md of the recipe repository (vectorized hyper-connection kernels, BF16
 tensor-parallel sums, and a few bug fixes).
 
-15 files changed, 6345 insertions(+), 330 deletions(-)
+15 files changed, 6356 insertions(+), 331 deletions(-)
 
 diff --git a/zig/kernels/cuda/hy4_flash.cu b/zig/kernels/cuda/hy4_flash.cu
 index b5176e3..b594c49 100644
@@ -5035,7 +5035,7 @@ index 1a961d0..deaab62 100644
          }
          return d.out;
 diff --git a/zig/src/families/hy4_flash/engine.zig b/zig/src/families/hy4_flash/engine.zig
-index 734e627..f8b44f9 100644
+index 734e627..d13add5 100644
 --- a/zig/src/families/hy4_flash/engine.zig
 +++ b/zig/src/families/hy4_flash/engine.zig
 @@ -5,6 +5,9 @@ const core = @import("core");
@@ -5259,7 +5259,28 @@ index 734e627..f8b44f9 100644
          for (m.graphs) |*g| if (g.*) |*x| x.exec.deinit();
          m.gpa.free(m.graphs);
          for (m.scratch.items) |*b| b.free();
-@@ -244,12 +363,39 @@ pub const Model = struct {
+@@ -226,9 +345,19 @@ pub const Model = struct {
+                 return .{ .d = m.d, .ptr = b.ptr + m.used.at, .len = n, .borrowed = true };
+             }
+         }
+-        var b = try cuda.DeviceBuffer.alloc(m.d, @max(len, 256 << 20));
++        // Blocks are never freed (captured graphs point into them) and a step only walks forward through them,
++        // so a request that outgrows every block strands the ones it skips. Prompt passes ask for score rows that
++        // grow by one chunk each pass: sizing each new block at least twice the largest keeps the total within
++        // about 2x the peak instead of growing with the square of the prompt length.
++        var largest: usize = 0;
++        for (m.scratch.items) |sb| largest = @max(largest, sb.len);
++        const grow = @max(@max(len, 256 << 20), 2 * largest);
++        var b = try cuda.DeviceBuffer.alloc(m.d, grow);
+         errdefer b.free();
+         try m.scratch.append(m.gpa, b);
++        var total: usize = 0;
++        for (m.scratch.items) |sb| total += sb.len;
++        std.log.info("hy4: scratch block {d} of {d} MiB (asked {d} MiB); {d} MiB in all", .{ m.scratch.items.len, grow >> 20, len >> 20, total >> 20 });
+         m.used = .{ .block = m.scratch.items.len - 1, .at = len };
+         return .{ .d = m.d, .ptr = b.ptr, .len = n, .borrowed = true };
+     }
+@@ -244,12 +373,39 @@ pub const Model = struct {
          return (try m.take(n)).ptr;
      }
  
@@ -5299,7 +5320,7 @@ index 734e627..f8b44f9 100644
      /// Profiling: the stream's work so far charged to part `p` (a synchronize when on).
      fn mark(m: *Model, p: usize, t: *i96) !void {
          const io = m.prof orelse return;
-@@ -275,10 +421,11 @@ pub const Model = struct {
+@@ -275,10 +431,11 @@ pub const Model = struct {
          errdefer m.tokens.shrinkRetainingCapacity(p0);
          try m.inputs(ids, p0);
          const rows = if (last) 1 else n;
@@ -5312,7 +5333,7 @@ index 734e627..f8b44f9 100644
          try cuda.memory.download(m.d, toks, std.mem.sliceAsBytes(out[0..rows]));
          if (logits) |full| try m.gatherLogits(rows, full);
      }
-@@ -292,41 +439,66 @@ pub const Model = struct {
+@@ -292,41 +449,66 @@ pub const Model = struct {
              const dev = try m.buf(all.len * 4);
              try g.allGather(m.s, m.local, dev, rows * vl * 4);
              try m.s.synchronize();
@@ -5384,7 +5405,7 @@ index 734e627..f8b44f9 100644
              m.reset();
              try cuda.graph.beginCapture(m.s, .relaxed);
              const out = ctx.run(m) catch |e| {
-@@ -338,12 +510,52 @@ pub const Model = struct {
+@@ -338,12 +520,52 @@ pub const Model = struct {
              defer g.deinit();
              const exec = try g.instantiate();
              try exec.upload(m.s);
@@ -5440,7 +5461,7 @@ index 734e627..f8b44f9 100644
          m.used = g.used;
          return g;
      }
-@@ -356,10 +568,15 @@ pub const Model = struct {
+@@ -356,10 +578,15 @@ pub const Model = struct {
                  return .{ .d = mm.d, .ptr = p, .len = len, .borrowed = true };
              }
          }.of;
@@ -5459,7 +5480,7 @@ index 734e627..f8b44f9 100644
          if (m.eg.layers == 0) return;
          const hash = try m.gpa.alloc(i32, n * engram.heads);
          defer m.gpa.free(hash);
-@@ -420,68 +637,171 @@ pub const Model = struct {
+@@ -420,68 +647,171 @@ pub const Model = struct {
              if (c.engram[i]) try m.engramAdd(if (L.engram) |*e| e else null, n);
              try m.mark(0, &t);
              stage = "attention";
@@ -5662,7 +5683,7 @@ index 734e627..f8b44f9 100644
          try m.mark(4, &t);
          const keys = p0 + n;
          const win: usize = c.window;
-@@ -490,47 +810,140 @@ pub const Model = struct {
+@@ -490,47 +820,140 @@ pub const Model = struct {
          if (a.dsa_idx) |ix| try index.dsaKeys(m, ix, x, pos, a.inv_freq, n);
          const dsa_indexed = c.is_v4 and !a.sliding and list == null and keys > recall and m.use_index;
          const indexed = (a.idx != null and keys > recall and m.use_index) or dsa_indexed;
@@ -5835,7 +5856,7 @@ index 734e627..f8b44f9 100644
          var t = t_;
          if (skip >= 0) t.experts += 1; // the other ranks' picks, planned as one more expert and skipped
          const pairs = n * per;
-@@ -538,13 +951,25 @@ pub const Model = struct {
+@@ -538,13 +961,25 @@ pub const Model = struct {
          const tile: usize = if (is_dec) 16 else cuda.experts.promptTile(.nvfp4);
          const items = cuda.grouped.maxItems(pairs, t.experts, tile);
          const wide = pairs > cuda.grouped.small;
@@ -5864,7 +5885,7 @@ index 734e627..f8b44f9 100644
              try g.decode(m.s, .down_bf16, .{ .x = act, .stride = t.width }, t, plan, y, items, pairs, tile, skip);
          } else {
              try g.prompt(m.s, .up, .{ .x = x, .stride = t.dims, .slots = per }, t, plan, act, items, pairs, tile, skip);
-@@ -555,51 +980,118 @@ pub const Model = struct {
+@@ -555,51 +990,118 @@ pub const Model = struct {
          return out;
      }
  
