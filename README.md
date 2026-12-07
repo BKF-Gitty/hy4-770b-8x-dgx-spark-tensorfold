@@ -1,0 +1,307 @@
+# Hy4 (770B MoE + DFly2) at TP8 on 8x NVIDIA DGX Spark
+
+This recipe runs [`tencent/Hy4`](https://huggingface.co/tencent/Hy4), a 770B-parameter mixture-of-experts model
+(~49B active) with a built-in DFly2 speculative drafter. It serves the model **tensor-parallel across 8 NVIDIA DGX
+Spark (GB10)** nodes on a patched [TensorFold](https://github.com/atakann/TensorFold/tree/hy4-flash). It builds on
+[spn259's 4-node recipe](https://github.com/spn259/hy4-770b-4x-dgx-spark-tensorfold) and adds:
+
+- one engine patch, [`patches/0002-hy4-tp8-8x-spark.patch`](patches/0002-hy4-tp8-8x-spark.patch), which goes
+  on top of upstream TensorFold and spn259's patch `0001`;
+- an 8-way NVFP4 weight pipeline, and a tool that reshards the routed experts into a tensor-parallel layout;
+- ops scripts (start, stop, memory guards, bench, soak), all driven by one `cluster.env`;
+- GPU test harnesses that check the new kernels byte for byte against the old ones.
+
+**Built with:** Google Gemini and Anthropic Claude, two AI models working together under the repository owner's
+direction. See [How it was built](#how-it-was-built).
+
+> Model weights are **not** included or redistributed. They come from Tencent under the Tencent Hy License.
+
+## Results (8x GB10, TP8, single stream)
+
+Final build (patch 0002 with the recommended switches). Temperature 0, the prompts in `scripts/bench.py`. Decode
+tok/s comes from rank 0's own log and excludes prefill.
+
+| workload | decode tok/s | tokens / round | ms / round |
+|---|---|---|---|
+| code (thinking off) | **57.4** | 4.38 | 76.2 |
+| prose (thinking off) | **34.2** | 1.87 | 54.7 |
+| JSON (thinking off) | **56.1** | 4.19 | 74.7 |
+| thinking high | **46.1** | 3.23 | 70.0 |
+
+- **Cold prefill:** 1,254 tok/s at 8K tokens. At 60K tokens, about 1,100 tok/s once warm (54.4-54.6 s); the first
+  60K request after startup took ~72 s.
+- **Quality:** 6/6 on the bench's factual checks, on every build.
+- **30-minute mixed soak:** 147 requests (code, prose, tool calls, thinking, plus a 60K prompt every 10 minutes),
+  **0 errors**. Lowest MemAvailable on any node was 32 GiB, and the guard raised no alerts. Live averages: code 57.8,
+  prose 35.1, tool 73.0, think 47.1 tok/s.
+
+### Progression
+
+Each step adds to the one before. Full trial tables are in [docs/RESULTS.md](docs/RESULTS.md), and what each change
+does is in [docs/CHANGES.md](docs/CHANGES.md).
+
+| build | code | prose | json | think | ms/round code / prose | cold prefill 8K / 60K |
+|---|---|---|---|---|---|---|
+| upstream + 0001 (drafts fixed at 6) | 29.0 | 12.5 | 27.0 | 24.2 | ~155 / ~154 | 688 / 507 |
+| + hyper-connection kernels, BF16 sums | 33.8 | 13.2 | 28.4 | 25.4 | | 820 / 578 |
+| + RoCE8 sums, adaptive drafts, prefill V2 | 34.2 | 18.7 | 30.9 | 27.5 | 126.4 / 97.5 | 1,177 / 1,045 |
+| + shared-expert split-K | 36.4 | 20.9 | 35.3 | 30.7 | 113.8 / 87.9 | 1,181 / 1,010 |
+| + tensor-parallel routed experts (resharded weights) | 42.8 | 26.4 | 42.0 | 37.3 | 97.9 / 73.4 | 1,243 / 1,099 |
+| + tensor-core attention projections | 44.2 | 26.9 | 41.9 | 38.1 | 94.9 / 66.3 | 1,247 / 1,102 |
+| + drafter sharding, FP8 drafter MLPs | 51.1 | 29.2 | 50.7 | 44.8 | 81.0 / 60.1 | |
+| + decode glue kernels | 55.6 | 32.7 | 54.0 | 44.9 | 78.8 / 57.1 | 1,254 / 1,043 |
+| **+ faster RoCE all-gathers (final)** | **57.4** | **34.2** | **56.1** | **46.1** | **76.2 / 54.7** | (unchanged) |
+
+A one-token step (drafting off) went from 67.4 ms to 49.5 ms.
+
+## Hardware and software
+
+- **8x NVIDIA DGX Spark (GB10, sm_121, 128 GB LPDDR5x shared by CPU and GPU)**, one rank per node. ConnectX-7 with both 200G RoCEv2
+  ports cabled to **one switch**, so every node is one hop from every other. The engine's RoCE all-gathers need
+  that; on a ring they fall back to NCCL. One node (rank 0, the "hub") runs the scripts and must reach the other
+  seven by key-based ssh.
+- **Disk:** a full run keeps the FP8 download eighth (~97 GB), the converted parts, the expert-parallel checkpoint
+  and the resharded experts on each node. Plan for roughly 400 GB free NVMe per node (an estimate; delete the FP8
+  download after conversion to save ~97 GB).
+- **TensorFold** [atakann/TensorFold](https://github.com/atakann/TensorFold) branch `hy4-flash`, commit
+  `3da0ab5b3110360f7445167e657ac4eb03cb7603`
+  - plus [spn259 patch 0001](https://github.com/spn259/hy4-770b-4x-dgx-spark-tensorfold/blob/cba92aa8562c0c597690084e2cd00c6dbfe145cb/patches/0001-hy4-770b-cuda-dsa-ring-tp4.patch)
+    (commit `cba92aa`, sha256 `549a9ed9...`, checked by the build);
+  - plus **patch 0002** from this repo.
+- **Zig 0.17.0** (TensorFold's `minimum_zig_version`; fetched and sha256-checked by `scripts/fetch-upstream.sh`).
+- **CUDA 13.3**, in the container `nvidia/cuda:13.3.1-devel-ubuntu24.04`, building for **sm_121a**
+  (`-Dsm=121a -Dnative-fp-decode=true`). Do not build with a host nvcc 13.0: its ptxas can hang on sm_121a kernels.
+- NCCL 2.31.2 on the host (prefill-size sums and startup), Docker with the NVIDIA container runtime, and Python 3.
+- The quantizer runs in a PyTorch + CUDA container (`TORCH_IMAGE` in `cluster.env`).
+
+## Step by step
+
+All commands run on the hub from the repo root unless a step says "on each node".
+
+### 0. Configure
+
+```bash
+cp cluster.env.example cluster.env
+$EDITOR cluster.env      # node IPs, users, hostnames, ssh options, model paths, HCA/NIC names, ports
+```
+
+Every script reads `cluster.env`, and nothing about your site is hard-coded anywhere else. The defaults name the
+two RoCE ports of a DGX Spark (`rocep1s0f1`, `roceP2p1s0f1`); check yours with `ibv_devices`.
+
+### 1. Get the weights: quantize `tencent/Hy4-FP8` 8 ways
+
+This is what was done for the results above. Each node downloads and converts only its own eighth of the 245
+shards, on its own GPU. Then the hub exchanges the pieces, so each node ends up with a complete expert-parallel
+rank folder.
+
+```bash
+scripts/fetch-upstream.sh                      # pinned TensorFold, spn259 recipe (patch 0001, quantize_hy4.py), Zig
+weights/make-part-lists.py weights/lists       # 8 download lists with sha256 (set HF_TOKEN if the repo is gated)
+weights/push-tools.sh                          # tools + lists + cluster.env -> ~/$HY4_DIR/weights on every node
+# on each node K (0..7), with nothing else using the GPU or most of the memory:
+bash ~/hy4/weights/pull-part.sh K              # its eighth of Hy4-FP8 (re-runnable, checksummed)
+bash ~/hy4/weights/convert-part.sh K           # FP8 -> ModelOpt NVFP4 experts (+BF16 attention/drafter), 8 buckets
+# back on the hub, once every node printed "convert done":
+weights/swap-parts.sh                          # exchange pieces via the hub; hard-link $HY4_EP_MODEL/rank<r>
+```
+
+The quantizer is spn259's NVFP4 math, used unchanged (`quantize_hy4.py`, fetched at a pinned commit). Our
+`weights/quantize_hy4_local.py` wraps it to read local shards and write 8 expert buckets instead of 4.
+
+*Not tested:* spn259 also publishes pre-sharded **TP4** weights
+([spnichol/Hy4-NVFP4-DFly2](https://huggingface.co/spnichol/Hy4-NVFP4-DFly2)). The tools here expect an 8-way
+expert-parallel layout (rank r holds experts 32r..32r+31, with `world: 8` in its index metadata), so using those
+would mean splitting each TP4 rank's 64 experts into two buckets. That has not been done or verified.
+
+### 2. Reshard the routed experts into the tensor-parallel layout
+
+`TF_HY4_MOE_TP=1` needs every rank to hold a 1/8 slice of all 256 experts instead of 32 whole experts:
+
+```bash
+python3 -I weights/reshard_moe_tp.py selftest                 # no writes: checks the cut against a byte reference
+python3 -I weights/reshard_moe_tp.py plan                     # probes all nodes, disk check; writes nothing
+python3 -I weights/reshard_moe_tp.py run --yes --common symlink
+```
+
+It takes about 6 minutes for all 8 nodes and is standard library only. Safety rules:
+- hosts come **only** from `cluster.env`: exactly 8 well-formed, distinct entries, and each worker checks its own
+  hostname;
+- the source `$HY4_EP_MODEL` is opened read-only;
+- the destination `$HY4_MODEL` must not exist yet, and every file is created new (`O_EXCL`);
+- every transferred file is checked by sha256, every header is checked, and a sample of experts is re-cut from the
+  source and compared byte for byte.
+
+`--common symlink` (what was used) links the non-expert files to the source folders, so **keep `$HY4_EP_MODEL`**.
+The default, `--common copy`, makes the new folders independent at the cost of ~47 GB more per node.
+
+### 3. Build the engine
+
+```bash
+scripts/build.sh            # upstream @3da0ab5b3 + 0001 + 0002, built in the CUDA 13.3 container
+                            # -> ~/$HY4_DIR/bin/tensorfold-native (start.sh copies it to the other nodes)
+tests/build-tests.sh        # optional: compile the GPU harnesses (add --run on an idle GPU)
+```
+
+Manual equivalent:
+```bash
+git clone -b hy4-flash https://github.com/atakann/TensorFold && cd TensorFold
+git checkout 3da0ab5b3110360f7445167e657ac4eb03cb7603
+git apply /path/to/0001-hy4-770b-cuda-dsa-ring-tp4.patch
+git apply /path/to/hy4-tp8-recipe/patches/0002-hy4-tp8-8x-spark.patch
+docker run --rm --user $(id -u):$(id -g) -e HOME=/src/.home -v /path/to/zig-0.17.0:/zig:ro -v $PWD:/src -w /src \
+  nvidia/cuda:13.3.1-devel-ubuntu24.04 \
+  /zig/zig build native -Doptimize=ReleaseFast -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=121a -Dnative-fp-decode=true
+```
+
+### 4. Start, use, stop
+
+```bash
+scripts/start.sh            # preflight on all 8 nodes, sync engine + scripts, launch, start the guard
+tail -f ~/hy4/run/rank0.log # wait for "serving hy4"
+curl -s http://<hub>:8895/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "hy4", "messages": [{"role": "user", "content": "Write a Python LRU cache."}],
+  "chat_template_kwargs": {"reasoning_effort": "no_think"}, "max_tokens": 512}'
+scripts/stop.sh             # STOP EVERYTHING
+```
+
+- **`scripts/stop.sh` is the one command to remember.** It stops every rank and every guard on all 8 nodes (TERM,
+  then KILL after a 20 s drain), then prints each node's free memory. Run it any time, as often as you like. It
+  exits non-zero if anything is still running or a node is unreachable.
+- `start.sh` refuses to launch if any node has less than `START_MIN_FREE_GIB` (100) GiB available, already runs a
+  rank, or lacks its weights. There is **no auto-restart**.
+- Use a different binary or switch set: `HY4_BIN=tensorfold-native-x HY4_ENV="TF_HY4_... HY4_MODEL=/path" scripts/start.sh`.
+  `HY4_ENV=""` gives plain upstream + 0001 behaviour (plus the always-on changes); point `HY4_MODEL` at
+  `$HY4_EP_MODEL` for that.
+- Benchmarks: `python3 scripts/bench.py all`, `python3 scripts/soak.py 1800`, and
+  `scripts/trial.sh <label> <binary> "<switches>"` for a full restart + quality + speed A/B.
+
+### Memory and safety
+
+GB10's GPU allocates from the same 128 GB as the OS. Running it out can **hard-lock a node** instead of failing an
+allocation, and a node that is out of memory stops answering ssh before anything gets killed. So there are two
+independent guards, and both are always on:
+
+| guard | where | trips when | action |
+|---|---|---|---|
+| `localguard.sh` | every node, next to its rank; needs no network | MemAvailable < `LOCAL_FLOOR_GIB` (6) | kills the local rank |
+| `guard.sh` | hub | any node < `GUARD_FLOOR_GIB` (8) GiB; a rank died while others live (3 checks); a node missed 3 checks | runs `stop.sh` on all nodes |
+
+Serving at 64K context, each node holds ~62 GiB of weights and had 33-34 GiB available at idle (32 GiB minimum during
+the soak). TensorFold keeps `RESERVE_GIB` (12) unallocated. Do not build, convert or run harnesses on a node that is
+serving unless you have checked its headroom.
+
+## Environment switches
+
+Every switch defaults to off/upstream behaviour, and rank 0's value wins on all ranks. A malformed value on any rank
+makes every rank exit with a message.
+
+**Recommended serving set** (the default `HY4_SERVE_ENV`; these produced the results above):
+```
+TF_HY4_ROCE8=1 TF_HY4_DRAFTS=auto TF_HY4_PREFILL_V2=1 TF_HY4_SHARED_SPLIT=auto TF_HY4_MOE_TP=1
+TF_HY4_ATTN_PROJ=1 TF_HY4_FAST_ROUND=2 TF_HY4_GLUE=all TF_HY4_ROCE_FAST=3   HY4_MODEL=<resharded dir>
+```
+
+| switch | values (default first) | what it does | recommended | exact? |
+|---|---|---|---|---|
+| `TF_HY4_FP8` | (upstream) on, `0` | attention projection weights quantized BF16 -> FP8 E4M3 on load; `0` keeps BF16 (not tested here; `TF_HY4_ATTN_PROJ` runs on the FP8 weights) | on (`rank.sh` sets `1`) | - |
+| `TF_HY4_ROCE8` | `0`, `1`, `ref` | sums <= 512 KiB over one-shot RoCE writes on 8 ranks (rank-order FP32 sum); `ref` = same sum over NCCL all-gather, for comparison | `1` | deterministic; not NCCL's order |
+| `TF_HY4_DRAFTS` | `6`, `1`..`6`, `auto` | drafts per round; `auto` picks 1/2/4/6 each round from DFly2's confidence head and a calibrated cost model | `auto` | lossless |
+| `TF_HY4_DRAFTS_CONF` | on, `0` | `0`: adaptive mode ignores the confidence head (acceptance EWMA only) | on | lossless |
+| `TF_HY4_ROW_COST_MS` | `102.5,9.62` | round-cost model T(k) = t0 + slope*k used by `auto` | default | lossless |
+| `TF_HY4_PREFILL_V2` | `0`, `1`, `2` | prefill kernels: `1` FlashMLA-style attention + 128x128 W8A16 projections + tensor-core DSA scoring; `2` adds W8A8 FP8 projections | `1` | BF16-noise level |
+| `TF_HY4_SHARED_SPLIT` | `0`, `1`/`auto`, `N` | split-K decode gate-up for the shared expert and dense MLP | `auto` | reassociation |
+| `TF_HY4_MOE_TP` | `0`, `1`/`auto`, `nosplit`, `2`/`4`/`6`/`8`/`12` | tensor-parallel routed experts (needs the resharded checkpoint) with adaptive or fixed split-K | `1` | reassociation |
+| `TF_HY4_ATTN_PROJ` | `0`, `1`/`auto`, `2`/`shard` | small-M FP8 tensor-core attention projections + fused norms; `2` also shards q_a/kv_a (needs `ROCE8=1`; harness-tested only) | `1` | **bit-exact** |
+| `TF_HY4_FAST_ROUND` | `0`, `1`, `2` | drafter: sharded correction/fusion matrices, padded head gathers, folded round calls; `2` adds FP8 drafter MLPs | `2` | lossless |
+| `TF_HY4_GLUE` | `0`, `1`/`auto`, `all`, `0x00`-`0x1f`, list | decode glue: `hc` 0x02, `memsets` 0x04, `overlap` 0x08, `mla_glue` 0x10 (auto = these four, bit-exact); `mla` 0x01 split-KV attention (in `all`) | `all` | auto bit-exact; `all` width-invariant |
+| `TF_HY4_ROCE_FAST` | `0`, `1`, `2`, `3` | bit 0: per-rail pinned proxy threads, cyclic peers, selective signaling; bit 1: fused gather + rank-order sum (+ epilogue) kernel | `3` | **bit-exact** |
+| `TF_HY4_ROCE_CPUS` | auto, `c0[,c1]` | CPUs for the two rail proxy threads (default: picked from the allowed CPU set) | auto | - |
+| `TF_ROCE_HCA` | from `NCCL_IB_HCA` | RoCE device names for the engine's all-gathers (else an include-form `NCCL_IB_HCA`, else the two Spark rails) | unset | - |
+| `TF_ROCE` | on, `0` | `0` disables the engine's RoCE all-gathers (everything over NCCL) | on | - |
+| `TF_NVFP4_DECODE_WARPS` | (upstream) | NVFP4 decode warps; `1` was tried, no change | unset | - |
+
+Script-level variables, passed through `HY4_ENV`:
+- `HY4_MODEL=<dir>`: checkpoint root holding `rank0..7`;
+- `HY4_NO_DRAFTS=1`: plain one-token decode;
+- `HY4_NSYS=1`: run rank 0 under `nsys launch`.
+
+## Known limitations
+
+- **Not batch-invariant across verify widths.** The target's numerics depend slightly on how many rows a round
+  verifies, so long greedy outputs change whenever the drafter makes different choices. Changing a drafter switch
+  can therefore change long outputs even though every draft is verified. The short quality prompts and reruns of
+  the same build + switches are stable. This was already true of the upstream engine.
+- **Prose is acceptance-bound:** about 1.8 accepted tokens per round, versus about 4.2-4.4 on code. A round's fixed
+  cost is still ~45-55 ms: per-layer gathers (~8 ms, latency-bound), routed experts (bandwidth-bound), MLA, and the
+  drafter's sequential stage.
+- **FP8 lm_head was not adopted.** The kernel is 2x faster, but it saves only ~1 ms/round, and it changed greedy
+  output on 3 of 10 prompts (98.4% argmax agreement). Using FP8 for draft tokens only would be lossless; it is not
+  implemented. The harness is kept in `tests/`.
+- **No structured output:** `response_format` (JSON schema) and `tool_choice: "required"` or a named tool need
+  constrained decoding, which TensorFold's Hy4 path refuses ("structured output is not built for Hy4-flash yet"),
+  even with `libtfgrammar` built (`scripts/build.sh --grammar`). `tool_choice: "auto"` works; the soak ran tool calls
+  that way. This comes from reading the engine source, not from a run on the final build.
+- **Text only:** image parts are refused (the Hy4 vision tower has no native kernels in TensorFold).
+- **Single stream** (`--parallel 1`). The one-token path (`--no-drafts`) is not CUDA-graphed.
+- **Prefill** reaches ~1,250 tok/s at 8K, but 60K stays near 1,100 tok/s: the later chunks are dominated by attention.
+- Tested only on the hardware above. The scripts assume one switch-connected 8-node cluster and a hub that reaches
+  every node.
+
+## How it was built
+
+The engineering was done by **AI models working together, under the repository owner's direction**:
+
+- **Google Gemini** (`gemini-4-neon-high` and `gemini-4-carbon-high`, through the `agy` CLI) wrote most of the
+  kernels and engine patches, analysed the nsys traces, and surveyed the community's Spark work.
+- **Anthropic Claude** (Claude Code, Opus 5.5) orchestrated the work, reviewed every patch against the source, fixed
+  bugs, and wrote the bitwise test harnesses and the resharding tool (a rewrite). It also merged the stacks and ran
+  the cluster trials and soaks.
+
+The workflow for each change: **Gemini writes the patch -> Claude reviews and fixes it and writes a bitwise
+harness against the real kernels -> the harness runs on a GB10 GPU -> A/B on the 8-node cluster (quality + speed +
+output hashes) -> 30-minute soak before promotion.** The reviews caught real bugs, among them:
+- a resharder that could have written to the wrong machines;
+- an agreement-bit collision between two switches;
+- attention output that depended on the verify width;
+- a RoCE send-queue overflow at 2 and 4 ranks;
+- a drafter graph replay that clobbered the target's hidden state.
+
+Details are in [docs/CHANGES.md](docs/CHANGES.md).
+
+## Credits
+
+- **[tencent/Hy4](https://huggingface.co/tencent/Hy4)**, Tencent: the model and its DFly2 drafter. Weights are under
+  the Tencent Hy License and are not redistributed here.
+- **[atakann/TensorFold](https://github.com/atakann/TensorFold/tree/hy4-flash)** (`hy4-flash` branch of
+  TensorFold, by the TensorFold contributors), Apache-2.0: the inference engine. **Code from:** patch 0002 modifies
+  TensorFold source files and adds three new ones; see the header of the patch and [NOTICE](NOTICE).
+- **[spn259/hy4-770b-4x-dgx-spark-tensorfold](https://github.com/spn259/hy4-770b-4x-dgx-spark-tensorfold)** by
+  Steven Nichols: the Hy4 port this builds on. **Code from:**
+  - patch `0001` (Hy4 family support, DSA indexer kernels, IndexCache, ring-safe all-gather), applied unchanged;
+  - `quantize_hy4.py` (streaming NVFP4 quantizer), used unchanged; `weights/quantize_hy4_local.py` is derived from it;
+  - the build recipe (Zig 0.17, CUDA 13.3 container, sm_121a flags).
+- **[jjang-ai/hy4-dgx-spark](https://github.com/jjang-ai/hy4-dgx-spark)** (Hy4 TP4 on SGLang). **Ideas from**, no
+  code:
+  - Hy4's DFly2 checkpoint carries a trained `confidence_head.proj` that can choose the draft depth each round (their
+    StairCut controller). `TF_HY4_DRAFTS=auto` uses that head with its own controller.
+  - Their stack TP-shards the routed experts (SGLang's default). That prompted us to measure the expert-parallel
+    straggler cost, which led to `TF_HY4_MOE_TP`.
+- **[jakejharris/jjh-hy4-dgx-spark](https://github.com/jakejharris/jjh-hy4-dgx-spark)** (Hy4 TP4 on TensorFold).
+  **Ideas from**, no code:
+  - a strict rank-0-first FP32 sum, so replicated computations agree on every rank, and fusing the RoCE gather with
+    that sum and the hyper-connection update (used in `TF_HY4_ROCE8` and `TF_HY4_ROCE_FAST=3`);
+  - pricing draft depth from a fixed, calibrated row-cost model instead of live timers (`TF_HY4_ROW_COST_MS`);
+  - their write-up of verify-width BF16 drift, which explains the batch-invariance note above.
+- **[ciprianveg/gb10-tensorfold](https://github.com/ciprianveg/gb10-tensorfold)**: their GLM-5.3 TP8 results on the
+  same hardware class were our yardstick for round time and prefill. Numbers only.
+- [mlc-ai/xgrammar](https://github.com/mlc-ai/xgrammar) (optional `--grammar` build), [Zig](https://ziglang.org),
+  NVIDIA CUDA and NCCL.
+
+## License
+
+- This repository (scripts, docs, tests, and patch 0002) is licensed under the **Apache License 2.0**; see
+  [LICENSE](LICENSE). Patch 0002 is a derivative work of TensorFold (Apache-2.0); see [NOTICE](NOTICE).
+- `weights/quantize_hy4_local.py` is derived from spn259's `quantize_hy4.py` (published under MIT / Apache-2.0) and
+  keeps its attribution header. Patch 0001 and `quantize_hy4.py` are fetched from their repository, not copied here.
+- **Model weights are under the Tencent Hy License.** They are not included, and the resharded or quantized
+  checkpoints you produce remain subject to it.

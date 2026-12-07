@@ -1,0 +1,44 @@
+Hy4 TP8 recipe for 8x NVIDIA DGX Spark
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains patches/0002-hy4-tp8-8x-spark.patch, a derivative work of TensorFold.
+The patch MODIFIES these TensorFold files:
+  zig/kernels/cuda/hy4_flash.cu
+  zig/src/cuda/roce.zig
+  zig/src/cuda/roce_verbs.zig
+  zig/src/cuda/tp_group.zig
+  zig/src/families/hy4_flash/cuda.zig
+  zig/src/families/hy4_flash/dfly.zig
+  zig/src/families/hy4_flash/engine.zig
+  zig/src/families/hy4_flash/host_test.zig
+  zig/src/families/hy4_flash/index.zig
+  zig/src/families/hy4_flash/native.zig
+  zig/src/families/hy4_flash/serve.zig
+  zig/src/families/hy4_flash/weights.zig
+and ADDS these files:
+  zig/src/families/hy4_flash/glue.zig
+  zig/src/families/hy4_flash/moe_tp.zig
+  zig/src/families/hy4_flash/shared_split.zig
+It applies to atakann/TensorFold (branch hy4-flash, commit 3da0ab5b3110360f7445167e657ac4eb03cb7603)
+after patch 0001 from spn259/hy4-770b-4x-dgx-spark-tensorfold (commit cba92aa).
+
+TensorFold's NOTICE, reproduced as required:
+----------------------------------------------------------------------------------------------------
+TensorFold
+Copyright 2026 TensorFold contributors
+https://github.com/ashhart/TensorFold
+
+TensorFold is licensed under the Apache License, Version 2.0 (LICENSE) from 0.6.0.
+Releases up to 0.5.0 were MIT-licensed, and code written before 0.6.0 keeps its
+MIT notice in LICENSES/MIT.txt. Third-party code and its licenses are listed in
+THIRD_PARTY_NOTICES.md.
+----------------------------------------------------------------------------------------------------
+
+weights/quantize_hy4_local.py is derived from scripts/quantize_hy4.py in
+https://github.com/spn259/hy4-770b-4x-dgx-spark-tensorfold by Steven Nichols (MIT / Apache-2.0).
+Patch 0001 and quantize_hy4.py themselves are not included; scripts/fetch-upstream.sh downloads them
+at a pinned commit and verifies their sha256.
+
+Model: tencent/Hy4 by Tencent. The model weights are licensed under the Tencent Hy License and are not
+included in or redistributed by this repository. Checkpoints produced with these tools remain subject
+to that license.

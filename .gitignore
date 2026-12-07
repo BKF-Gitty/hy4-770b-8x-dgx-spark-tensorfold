@@ -1,0 +1,12 @@
+# local configuration (copy cluster.env.example to cluster.env)
+cluster.env
+
+# fetched by scripts/build.sh / scripts/fetch-upstream.sh
+upstream/
+build/
+
+# outputs
+*.log
+__pycache__/
+tests/bin/
+weights/lists/
