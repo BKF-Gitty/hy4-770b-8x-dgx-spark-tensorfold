@@ -16,6 +16,8 @@ cd "$HOME/$HY4_DIR"
 # HY4_NSYS=1 (rank 0 only): run under `nsys launch`; capture with `nsys start/stop --session=hy4`
 PRE=(); if [ -n "${HY4_NSYS:-}" ] && [ "$R" = 0 ]; then PRE=(nsys launch --session-new=hy4 --trace=cuda,nvtx,osrt --cuda-graph-trace=node --wait=primary); fi
 EXTRA=(); [ -n "${HY4_NO_DRAFTS:-}" ] && EXTRA+=(--no-drafts)   # HY4_ENV="HY4_NO_DRAFTS=1": plain one-token decode
+[ -n "${HY4_THINK_BUDGET:-}" ] && EXTRA+=(--thinking-budget "$HY4_THINK_BUDGET")   # default thinking cap (tokens); a request's thinking_budget overrides it
+[ -n "${HY4_LOOP_GUARD:-}" ] && EXTRA+=(--loop-guard)   # close the think block early when the reasoning starts repeating (off by default)
 exec "${PRE[@]}" "$HOME/$HY4_DIR/bin/$HY4_BIN" serve --backend cuda --tp 8 --rank "$R" --host 0.0.0.0 --port "$PORT" \
   --context "$CONTEXT" --parallel 1 --max-inflight 4 --no-update-check --name hy4 "${EXTRA[@]}" \
   "$MODEL/rank$R" > "$HERE/rank$R.log" 2>&1 < /dev/null

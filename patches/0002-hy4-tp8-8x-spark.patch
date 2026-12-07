@@ -8,7 +8,7 @@ with patches/0001-hy4-770b-cuda-dsa-ring-tp4.patch from spn259/hy4-770b-4x-dgx-s
 License: Apache License 2.0, the license of TensorFold. This patch is a derivative work of TensorFold.
 Modification notice (Apache-2.0 section 4(b)): this patch MODIFIES these TensorFold files
     zig/kernels/cuda/hy4_flash.cu
-    zig/src/cuda/roce.zig, zig/src/cuda/roce_verbs.zig, zig/src/cuda/tp_group.zig
+    zig/src/cuda/nccl.zig, zig/src/cuda/roce.zig, zig/src/cuda/roce_verbs.zig, zig/src/cuda/tp_group.zig
     zig/src/families/hy4_flash/{cuda,dfly,engine,host_test,index,native,serve,weights}.zig
 and ADDS these new files
     zig/src/families/hy4_flash/{glue,moe_tp,shared_split}.zig
@@ -16,10 +16,10 @@ All new behaviour is behind TF_HY4_* environment switches (default off), except 
 listed in docs/CHANGES.md of the recipe repository (vectorized hyper-connection kernels, BF16
 tensor-parallel sums, and a few bug fixes).
 
-15 files changed, 6356 insertions(+), 331 deletions(-)
+16 files changed, 7060 insertions(+), 357 deletions(-)
 
 diff --git a/zig/kernels/cuda/hy4_flash.cu b/zig/kernels/cuda/hy4_flash.cu
-index b5176e3..b594c49 100644
+index b5176e3..73b5332 100644
 --- a/zig/kernels/cuda/hy4_flash.cu
 +++ b/zig/kernels/cuda/hy4_flash.cu
 @@ -45,92 +45,459 @@ extern "C" __global__ void __launch_bounds__(128) tf_hy4_expand_v_256(const __nv
@@ -757,7 +757,7 @@ index b5176e3..b594c49 100644
  // A thread a row: sigmoid scores, the top k of score + bias, weights = scores normalized times scale.
  extern "C" __global__ void tf_hy4_route(const float* logits, const float* bias, int* ids, float* wts, int64_t rows,
                                          int E, int K, float scale) {
-@@ -310,6 +874,59 @@ extern "C" __global__ void __launch_bounds__(256) tf_hy4_addb(float* a, const __
+@@ -310,6 +874,78 @@ extern "C" __global__ void __launch_bounds__(256) tf_hy4_addb(float* a, const __
    if (i < n) a[i] += __bfloat162float(b[i]);
  }
  
@@ -779,6 +779,25 @@ index b5176e3..b594c49 100644
 +    return;
 +  }
 +  if (i < n) a[i] = __float2bfloat16_rn(__bfloat162float(a[i]) + __bfloat162float(b[i]));
++}
++
++// moe_glue.cu's tf_moe_combine (bf16 y, bf16 out: one fp32 fma chain a value in slot order, rounded once) followed by
++// tf_hy4_add_bf16 of `add` (bf16(a + b) in fp32), in one pass: the MoE's routed + shared sum (TF_HY4_COMBINE_FIX).
++// grid (rows, ceil(dims / 256)), block 256, as tf_moe_combine.
++extern "C" __global__ void __launch_bounds__(256) tf_hy4_combine_add(const __nv_bfloat16* __restrict__ y,
++                                                                     const float* __restrict__ w,
++                                                                     const __nv_bfloat16* __restrict__ add,
++                                                                     __nv_bfloat16* __restrict__ out, int slots,
++                                                                     int dims) {
++  const int64_t r = blockIdx.x;
++  const int d = blockIdx.y * 256 + threadIdx.x;
++  if (d >= dims) return;
++  float acc = 0.f;
++#pragma unroll 8
++  for (int k = 0; k < slots; ++k)
++    acc = __fmaf_rn(w[r * slots + k], __bfloat162float(y[(r * slots + k) * (int64_t)dims + d]), acc);
++  const float routed = __bfloat162float(__float2bfloat16_rn(acc));
++  out[r * dims + d] = __float2bfloat16_rn(__fadd_rn(routed, __bfloat162float(add[r * dims + d])));
 +}
 +
 +// out[i] = bf16(sum_{r=0..world-1} float(all[r * n + i])) in strict rank order (left-associated fp32, bit-identical on every rank).
@@ -817,10 +836,377 @@ index b5176e3..b594c49 100644
  // Expert parallel picks: ids lo..lo+count-1 to this rank's 0..count-1, the others to `count` (skipped) at weight 0.
  extern "C" __global__ void __launch_bounds__(256) tf_hy4_own(int* picks, float* wts, int64_t n, int lo, int count) {
    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-@@ -722,3 +1339,2311 @@ extern "C" __global__ void __launch_bounds__(256) tf_hy4_dsa_select(const float*
+@@ -722,3 +1358,2678 @@ extern "C" __global__ void __launch_bounds__(256) tf_hy4_dsa_select(const float*
    }
    if (t == 0) cnt[r] = k;
  }
++
++// Single-pass streaming top-K selector for TF_HY4_FAST_SELECT=1 (k <= 2048, byte-identical to tf_hy4_dsa_select).
++// Streams scores once via coalesced 128-bit ld.global.cs.v4.u32 loads in ascending index order, keeping a running
++// threshold (min key of current top-k) and compacting a 4096-entry SMEM buffer in-place via 11/11/10-bit radix select
++// with early exit. Static SMEM = 41,088 B (< 48 KiB) -> 2 CTAs/SM (16 warps/SM) on GB10 sm_121a, zero opt-in needed.
++namespace hy4_dsa_sel_fast {
++
++constexpr int T = 256;
++constexpr int W = T / 32;
++constexpr int CAP = 4096;  // >= max_topk (2048) + TILE (2048)
++
++__device__ __forceinline__ uint32_t order_key_u32(uint32_t u) {
++  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
++  const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(u >> 31)) | 0x80000000u;
++  return u ^ mask;
++}
++
++__device__ __forceinline__ uint4 ld_cs_u4(const uint32_t* ptr) {
++  uint4 v;
++  asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
++      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++      : "l"(ptr));
++  return v;
++}
++
++__device__ __forceinline__ uint32_t block_scan_u32(uint32_t v, uint32_t (*wsum)[W], int slot, uint32_t* total) {
++  const int lane = threadIdx.x & 31;
++  const int warp = threadIdx.x >> 5;
++  uint32_t inc = v;
++#pragma unroll
++  for (int o = 1; o < 32; o <<= 1) {
++    const uint32_t s = __shfl_up_sync(0xffffffffu, inc, o);
++    if (lane >= o) inc += s;
++  }
++  if (lane == 31) wsum[slot][warp] = inc;
++  __syncthreads();
++  uint32_t before = inc - v;
++#pragma unroll
++  for (int w = 0; w < W; ++w) {
++    if (w < warp) before += wsum[slot][w];
++  }
++  uint32_t all = 0u;
++#pragma unroll
++  for (int w = 0; w < W; ++w) all += wsum[slot][w];
++  *total = all;
++  return before;
++}
++
++__device__ __forceinline__ uint32_t block_min_u32(uint32_t v, uint32_t* wbuf) {
++  const int lane = threadIdx.x & 31;
++  const int warp = threadIdx.x >> 5;
++#pragma unroll
++  for (int o = 16; o > 0; o >>= 1) {
++    const uint32_t other = __shfl_xor_sync(0xffffffffu, v, o);
++    if (other < v) v = other;
++  }
++  if (lane == 0) wbuf[warp] = v;
++  __syncthreads();
++  uint32_t mn = wbuf[0];
++#pragma unroll
++  for (int w = 1; w < W; ++w) {
++    const uint32_t x = wbuf[w];
++    if (x < mn) mn = x;
++  }
++  __syncthreads();
++  return mn;
++}
++
++template <int BITS, int SHIFT>
++__device__ __forceinline__ void radix_pass(const uint32_t* s_key, int N, uint32_t* hist, uint32_t (*wsum)[W],
++                                           uint32_t* sh_prefix, int* sh_need, int* sh_bincnt, uint32_t& prefix,
++                                           uint32_t& fixed, int& rem_need, int& bincnt) {
++  constexpr int BINS = 1 << BITS;
++  constexpr uint32_t MASK = static_cast<uint32_t>(BINS - 1);
++  constexpr int PER = BINS / T;  // 8 for BITS=11, 4 for BITS=10
++  const int t = threadIdx.x;
++  const int lane = t & 31;
++  const unsigned below = (1u << lane) - 1u;
++
++  for (int b = t; b < BINS; b += T) hist[b] = 0u;
++  __syncthreads();
++
++  for (int base_i = 0; base_i < N; base_i += T) {
++    const int i = base_i + t;
++    const bool in = (i < N);
++    const uint32_t u = in ? s_key[i] : 0u;
++    const int b = (in && ((u & fixed) == prefix)) ? static_cast<int>((u >> SHIFT) & MASK) : BINS;
++    if (__any_sync(0xffffffffu, b < BINS)) {
++      const unsigned same = __match_any_sync(0xffffffffu, b);
++      if (b < BINS && (same & below) == 0u) atomicAdd(&hist[b], static_cast<uint32_t>(__popc(same)));
++    }
++  }
++  __syncthreads();
++
++  uint32_t h[PER];
++  uint32_t own = 0u;
++#pragma unroll
++  for (int j = 0; j < PER; ++j) {
++    const uint32_t c = hist[(BINS - 1) - PER * t - j];
++    h[j] = c;
++    own += c;
++  }
++  uint32_t total = 0u;
++  const uint32_t before = block_scan_u32(own, wsum, 0, &total);
++  const uint32_t after = before + own;
++  if (before < static_cast<uint32_t>(rem_need) && after >= static_cast<uint32_t>(rem_need)) {
++    uint32_t above = before;
++    uint32_t digit = 0u;
++    uint32_t bc = 0u;
++#pragma unroll
++    for (int j = 0; j < PER; ++j) {
++      if (above + h[j] >= static_cast<uint32_t>(rem_need)) {
++        digit = static_cast<uint32_t>((BINS - 1) - PER * t - j);
++        bc = h[j];
++        break;
++      }
++      above += h[j];
++    }
++    *sh_need = rem_need - static_cast<int>(above);
++    *sh_prefix = prefix | (digit << SHIFT);
++    *sh_bincnt = static_cast<int>(bc);
++  }
++  __syncthreads();
++  rem_need = *sh_need;
++  prefix = *sh_prefix;
++  bincnt = *sh_bincnt;
++  fixed |= (MASK << SHIFT);
++  __syncthreads();
++}
++
++template <bool TO_GLOBAL>
++__device__ __forceinline__ uint32_t compact(uint32_t* s_key, int* s_idx, uint32_t* hist, uint32_t (*wsum)[W],
++                                            uint32_t* sh_prefix, int* sh_need, int* sh_bincnt, int N, int k,
++                                            int* tok_row) {
++  const int t = threadIdx.x;
++  uint32_t prefix = 0u, fixed = 0u;
++  int rem_need = k, bincnt = 0;
++
++  radix_pass<11, 21>(s_key, N, hist, wsum, sh_prefix, sh_need, sh_bincnt, prefix, fixed, rem_need, bincnt);
++  bool early_exact = (rem_need == bincnt);
++  if (!early_exact) {
++    radix_pass<11, 10>(s_key, N, hist, wsum, sh_prefix, sh_need, sh_bincnt, prefix, fixed, rem_need, bincnt);
++    early_exact = (rem_need == bincnt);
++  }
++  if (!early_exact) {
++    radix_pass<10, 0>(s_key, N, hist, wsum, sh_prefix, sh_need, sh_bincnt, prefix, fixed, rem_need, bincnt);
++    early_exact = (rem_need == bincnt);
++  }
++
++  if (early_exact) {
++    int run_take = 0;
++    uint32_t local_min = 0xFFFFFFFFu;
++    int slot = 0;
++    for (int base_i = 0; base_i < N; base_i += T) {
++      const int i = base_i + t;
++      const bool in = (i < N);
++      const uint32_t u = in ? s_key[i] : 0u;
++      const int id = in ? s_idx[i] : 0;
++      const bool take = in && (u >= prefix);
++      uint32_t all_take = 0u;
++      const int at = run_take + static_cast<int>(block_scan_u32(static_cast<uint32_t>(take), wsum, slot, &all_take));
++      slot ^= 1;
++      if (take) {
++        if constexpr (TO_GLOBAL) {
++          tok_row[at] = id;
++        } else {
++          s_key[at] = u;
++          s_idx[at] = id;
++          if (u < local_min) local_min = u;
++        }
++      }
++      run_take += static_cast<int>(all_take);
++    }
++    if constexpr (TO_GLOBAL) {
++      return 0u;
++    } else {
++      __syncthreads();
++      return block_min_u32(local_min, wsum[0]);
++    }
++  } else {
++    int run_take = 0, run_eq = 0;
++    for (int base_i = 0; base_i < N; base_i += T) {
++      const int i = base_i + t;
++      const bool in = (i < N);
++      const uint32_t u = in ? s_key[i] : 0u;
++      const int id = in ? s_idx[i] : 0;
++      const bool eq = in && (u == prefix);
++      const bool gt = in && (u > prefix);
++      uint32_t all_eq = 0u;
++      const int seen = run_eq + static_cast<int>(block_scan_u32(static_cast<uint32_t>(eq), wsum, 0, &all_eq));
++      const bool take = gt || (eq && seen < rem_need);
++      uint32_t all_take = 0u;
++      const int at = run_take + static_cast<int>(block_scan_u32(static_cast<uint32_t>(take), wsum, 1, &all_take));
++      if (take) {
++        if constexpr (TO_GLOBAL) {
++          tok_row[at] = id;
++        } else {
++          s_key[at] = u;
++          s_idx[at] = id;
++        }
++      }
++      run_eq += static_cast<int>(all_eq);
++      run_take += static_cast<int>(all_take);
++    }
++    if constexpr (!TO_GLOBAL) {
++      __syncthreads();
++    }
++    return prefix;
++  }
++}
++
++}  // namespace hy4_dsa_sel_fast
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_hy4_dsa_select_fast(
++    const float* __restrict__ scores, int* __restrict__ tok, int* __restrict__ cnt,
++    int64_t nk, const int* __restrict__ pos, int k) {
++  using namespace hy4_dsa_sel_fast;
++  __shared__ __align__(16) uint32_t s_key[CAP];
++  __shared__ __align__(16) int s_idx[CAP];
++  __shared__ uint32_t hist[2048];
++  __shared__ uint32_t wsum[2][W];
++  __shared__ uint32_t sh_prefix;
++  __shared__ int sh_need, sh_bincnt;
++
++  const int64_t r = blockIdx.x;
++  const int t = threadIdx.x;
++  const int64_t vis = static_cast<int64_t>(pos[0]) + r + 1;
++  const int64_t limit = nk < vis ? nk : vis;
++  int* tok_row = tok + r * k;
++  if (k <= 0) {
++    if (t == 0) cnt[r] = 0;
++    return;
++  }
++  if (limit <= k) {
++    for (int64_t i = t; i < limit; i += T) tok_row[i] = static_cast<int>(i);
++    if (t == 0) cnt[r] = static_cast<int>(limit);
++    return;
++  }
++
++  const uint32_t* row = reinterpret_cast<const uint32_t*>(scores + r * nk);
++  const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u) && ((k & 3) == 0);
++
++  // Phase 1: seed buffer with first k elements [0, k) and compute initial threshold = min_key.
++  uint32_t local_min = 0xFFFFFFFFu;
++  if (aligned4) {
++    const int k4 = k >> 2;
++    for (int i4 = t; i4 < k4; i4 += T) {
++      const uint4 raw = ld_cs_u4(row + (i4 << 2));
++      const uint32_t u0 = order_key_u32(raw.x);
++      const uint32_t u1 = order_key_u32(raw.y);
++      const uint32_t u2 = order_key_u32(raw.z);
++      const uint32_t u3 = order_key_u32(raw.w);
++      const int bi = i4 << 2;
++      *reinterpret_cast<uint4*>(&s_key[bi]) = make_uint4(u0, u1, u2, u3);
++      *reinterpret_cast<int4*>(&s_idx[bi]) = make_int4(bi, bi + 1, bi + 2, bi + 3);
++      uint32_t m = u0 < u1 ? u0 : u1;
++      if (u2 < m) m = u2;
++      if (u3 < m) m = u3;
++      if (m < local_min) local_min = m;
++    }
++  } else {
++    for (int i = t; i < k; i += T) {
++      const uint32_t u = order_key_u32(row[i]);
++      s_key[i] = u;
++      s_idx[i] = i;
++      if (u < local_min) local_min = u;
++    }
++  }
++  __syncthreads();
++  uint32_t thresh = block_min_u32(local_min, wsum[0]);
++  int buf_len = k;
++  int scan_slot = 0;
++
++  // Phase 2: single streaming pass over [k, limit) in 2048-element tiles (2x coalesced uint4/thread).
++  // Ascending scan guarantees any future tie (u == thresh) loses to existing top-k entries (smaller index),
++  // so strict u > thresh is both necessary and sufficient for candidacy.
++  for (int64_t base = k; base < limit; base += 2048) {
++    const int64_t idx0 = base + static_cast<int64_t>(t) * 4;
++    const int64_t idx1 = base + 1024 + static_cast<int64_t>(t) * 4;
++
++    uint4 r0 = make_uint4(0u, 0u, 0u, 0u);
++    uint4 r1 = make_uint4(0u, 0u, 0u, 0u);
++    if (aligned4 && idx0 + 3 < limit) {
++      r0 = ld_cs_u4(row + idx0);
++    } else {
++      if (idx0 + 0 < limit) r0.x = row[idx0 + 0];
++      if (idx0 + 1 < limit) r0.y = row[idx0 + 1];
++      if (idx0 + 2 < limit) r0.z = row[idx0 + 2];
++      if (idx0 + 3 < limit) r0.w = row[idx0 + 3];
++    }
++    if (aligned4 && idx1 + 3 < limit) {
++      r1 = ld_cs_u4(row + idx1);
++    } else {
++      if (idx1 + 0 < limit) r1.x = row[idx1 + 0];
++      if (idx1 + 1 < limit) r1.y = row[idx1 + 1];
++      if (idx1 + 2 < limit) r1.z = row[idx1 + 2];
++      if (idx1 + 3 < limit) r1.w = row[idx1 + 3];
++    }
++
++    const uint32_t u00 = (idx0 + 0 < limit) ? order_key_u32(r0.x) : 0u;
++    const uint32_t u01 = (idx0 + 1 < limit) ? order_key_u32(r0.y) : 0u;
++    const uint32_t u02 = (idx0 + 2 < limit) ? order_key_u32(r0.z) : 0u;
++    const uint32_t u03 = (idx0 + 3 < limit) ? order_key_u32(r0.w) : 0u;
++
++    const uint32_t u10 = (idx1 + 0 < limit) ? order_key_u32(r1.x) : 0u;
++    const uint32_t u11 = (idx1 + 1 < limit) ? order_key_u32(r1.y) : 0u;
++    const uint32_t u12 = (idx1 + 2 < limit) ? order_key_u32(r1.z) : 0u;
++    const uint32_t u13 = (idx1 + 3 < limit) ? order_key_u32(r1.w) : 0u;
++
++    const bool m00 = u00 > thresh;
++    const bool m01 = u01 > thresh;
++    const bool m02 = u02 > thresh;
++    const bool m03 = u03 > thresh;
++
++    const bool m10 = u10 > thresh;
++    const bool m11 = u11 > thresh;
++    const bool m12 = u12 > thresh;
++    const bool m13 = u13 > thresh;
++
++    const uint32_t c0 = static_cast<uint32_t>(m00) + static_cast<uint32_t>(m01) +
++                        static_cast<uint32_t>(m02) + static_cast<uint32_t>(m03);
++    const uint32_t c1 = static_cast<uint32_t>(m10) + static_cast<uint32_t>(m11) +
++                        static_cast<uint32_t>(m12) + static_cast<uint32_t>(m13);
++    const uint32_t packed = c0 | (c1 << 16);
++
++    uint32_t total_packed = 0u;
++    const uint32_t before_packed = block_scan_u32(packed, wsum, scan_slot, &total_packed);
++    scan_slot ^= 1;
++
++    const int tot0 = static_cast<int>(total_packed & 0xFFFFu);
++    const int tot1 = static_cast<int>(total_packed >> 16);
++    const int tot = tot0 + tot1;
++    if (tot == 0) continue;
++
++    if (buf_len + tot > CAP) {
++      __syncthreads();
++      thresh = compact<false>(s_key, s_idx, hist, wsum, &sh_prefix, &sh_need, &sh_bincnt, buf_len, k, nullptr);
++      buf_len = k;
++      scan_slot = 0;
++    }
++
++    if (c0 != 0u) {
++      int dst = buf_len + static_cast<int>(before_packed & 0xFFFFu);
++      if (m00) { s_key[dst] = u00; s_idx[dst] = static_cast<int>(idx0 + 0); ++dst; }
++      if (m01) { s_key[dst] = u01; s_idx[dst] = static_cast<int>(idx0 + 1); ++dst; }
++      if (m02) { s_key[dst] = u02; s_idx[dst] = static_cast<int>(idx0 + 2); ++dst; }
++      if (m03) { s_key[dst] = u03; s_idx[dst] = static_cast<int>(idx0 + 3); ++dst; }
++    }
++    if (c1 != 0u) {
++      int dst = buf_len + tot0 + static_cast<int>(before_packed >> 16);
++      if (m10) { s_key[dst] = u10; s_idx[dst] = static_cast<int>(idx1 + 0); ++dst; }
++      if (m11) { s_key[dst] = u11; s_idx[dst] = static_cast<int>(idx1 + 1); ++dst; }
++      if (m12) { s_key[dst] = u12; s_idx[dst] = static_cast<int>(idx1 + 2); ++dst; }
++      if (m13) { s_key[dst] = u13; s_idx[dst] = static_cast<int>(idx1 + 3); ++dst; }
++    }
++    buf_len += tot;
++  }
++
++  // Phase 3: final compaction (or direct copy when buf_len == k) in strictly ascending index order.
++  __syncthreads();
++  if (buf_len == k) {
++    for (int i = t; i < k; i += T) tok_row[i] = s_idx[i];
++  } else {
++    compact<true>(s_key, s_idx, hist, wsum, &sh_prefix, &sh_need, &sh_bincnt, buf_len, k, tok_row);
++  }
++  if (t == 0) cnt[r] = k;
++}
 +
 +// DFly confidence head: out[r] = dot(h[r], w) + bias for r in 0..rows-1 (h bf16 [rows][D], w fp32 [D]).
 +extern "C" __global__ void __launch_bounds__(256) tf_hy4_dfly_conf(const __nv_bfloat16* __restrict__ h,
@@ -3129,6 +3515,19 @@ index b5176e3..b594c49 100644
 +    }
 +  }
 +}
+diff --git a/zig/src/cuda/nccl.zig b/zig/src/cuda/nccl.zig
+index c1248b7..062e105 100644
+--- a/zig/src/cuda/nccl.zig
++++ b/zig/src/cuda/nccl.zig
+@@ -62,6 +62,8 @@ pub const Api = struct {
+     ncclGetErrorString: *const fn (R) callconv(.c) ?[*:0]const u8,
+     ncclAllReduce: *const fn (D, D, usize, DataType, RedOp, Comm, abi.Stream) callconv(.c) R,
+     ncclAllGather: *const fn (D, D, usize, DataType, Comm, abi.Stream) callconv(.c) R,
++    /// recvcount values a rank: rank r keeps the sum of sendbuff[r * recvcount ..] (in place when recvbuff is that slice).
++    ncclReduceScatter: *const fn (D, D, usize, DataType, RedOp, Comm, abi.Stream) callconv(.c) R,
+     ncclBroadcast: *const fn (D, D, usize, DataType, c_int, Comm, abi.Stream) callconv(.c) R,
+     ncclSend: *const fn (D, usize, DataType, c_int, Comm, abi.Stream) callconv(.c) R,
+     ncclRecv: *const fn (D, usize, DataType, c_int, Comm, abi.Stream) callconv(.c) R,
 diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
 index 1dbf21c..b9104f8 100644
 --- a/zig/src/cuda/roce.zig
@@ -3786,7 +4185,7 @@ index 1d7a7bd..d0eb235 100644
 +    return link_local orelse error.NoHca;
  }
 diff --git a/zig/src/cuda/tp_group.zig b/zig/src/cuda/tp_group.zig
-index b3ba2a9..24a5ff5 100644
+index b3ba2a9..d24a22a 100644
 --- a/zig/src/cuda/tp_group.zig
 +++ b/zig/src/cuda/tp_group.zig
 @@ -4,6 +4,7 @@ const nccl = @import("nccl.zig");
@@ -3821,7 +4220,7 @@ index b3ba2a9..24a5ff5 100644
      }
  
      /// A failed RoCE gather's error (its rows hold nothing valid): call it after a synchronize that reads a gather.
-@@ -94,11 +105,21 @@ pub const Group = struct {
+@@ -94,11 +105,32 @@ pub const Group = struct {
          try g.call(g.lib.api.ncclAllGather(mine, all, bytes, .u8, g.comm, s.handle), "ncclAllGather");
      }
  
@@ -3840,10 +4239,21 @@ index b3ba2a9..24a5ff5 100644
 +        try g.call(g.lib.api.ncclAllReduce(ptr, ptr, count, .bf16, .sum, g.comm, s.handle), "ncclAllReduce");
 +    }
 +
++    /// `world * count` bf16 values at `all` summed over the ranks; this rank's block of `count` (at all + rank *
++    /// count * 2) is left in place there, on `s`. NCCL's ring order, not a rank-order sum (sequence parallel).
++    pub fn reduceScatterBf16(g: *const Group, s: Stream, all: u64, count: usize) !void {
++        try g.call(g.lib.api.ncclReduceScatter(all, all + g.rank * count * 2, count, .bf16, .sum, g.comm, s.handle), "ncclReduceScatter");
++    }
++
++    /// `bytes` at `src` on rank `root` into `dst` on every rank, on `s` (always NCCL).
++    pub fn broadcast(g: *const Group, s: Stream, src: u64, dst: u64, bytes: usize, root: usize) !void {
++        try g.call(g.lib.api.ncclBroadcast(src, dst, bytes, .u8, @intCast(root), g.comm, s.handle), "ncclBroadcast");
++    }
++
      /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
      fn call(g: *const Group, res: nccl.Result, what: []const u8) !void {
          if (res != 0 and g.aborted.load(.acquire)) return error.Aborted;
-@@ -250,3 +271,28 @@ test "benchmark group: communicator count and rank refuse stored placement hints
+@@ -250,3 +282,28 @@ test "benchmark group: communicator count and rank refuse stored placement hints
      defer Fake.fail_count = false;
      try std.testing.expectError(error.NcclFailed, g.benchmarkShape());
  }
@@ -3873,7 +4283,7 @@ index b3ba2a9..24a5ff5 100644
 +    try std.testing.expectEqual(@as(usize, 43008), Fake.seen_count);
 +}
 diff --git a/zig/src/families/hy4_flash/cuda.zig b/zig/src/families/hy4_flash/cuda.zig
-index 808097e..af2f1ce 100644
+index 808097e..7c6c115 100644
 --- a/zig/src/families/hy4_flash/cuda.zig
 +++ b/zig/src/families/hy4_flash/cuda.zig
 @@ -27,6 +27,9 @@ fn cdiv(a: usize, b: usize) u32 {
@@ -3886,23 +4296,28 @@ index 808097e..af2f1ce 100644
  /// hy4_flash.cu's kernels.
  pub const Kernels = struct {
      mod: cuda.Module,
-@@ -40,7 +43,10 @@ pub const Kernels = struct {
+@@ -40,7 +43,11 @@ pub const Kernels = struct {
      bias_fn: Function,
      add16_fn: Function,
      add32_fn: Function,
 +    rank_sum_fn: Function,
      addb_fn: Function,
 +    add_bf16_fn: Function,
++    combine_add_fn: Function,
 +    rank_sum_bf16_fn: Function,
      own_fn: Function,
      window_fn: Function,
      put_fn: Function,
-@@ -52,21 +58,55 @@ pub const Kernels = struct {
+@@ -52,21 +59,59 @@ pub const Kernels = struct {
      idx_tokens: Function,
      layernorm: Function,
      dsa_scores: Function,
 +    dsa_scores_v2: Function,
      dsa_select: Function,
++    dsa_select_fast: Function,
++    /// TF_HY4_FAST_SELECT (native.zig sets it once the ranks agree): dsaSelect runs tf_hy4_dsa_select_fast, the
++    /// same lists in one read of the scores.
++    fast_select: bool = false,
 +    mla_causal_v2: Function,
 +    mla_sparse_v2: Function,
 +    mla_decode_causal_split: Function,
@@ -3954,23 +4369,25 @@ index 808097e..af2f1ce 100644
              .mod = mod,
              .absorb = try mod.function("tf_hy4_absorb_q_192"),
              .expand = try mod.function("tf_hy4_expand_v_256"),
-@@ -78,7 +118,10 @@ pub const Kernels = struct {
+@@ -78,7 +123,11 @@ pub const Kernels = struct {
              .bias_fn = try mod.function("tf_hy4_bias"),
              .add16_fn = try mod.function("tf_hy4_add16"),
              .add32_fn = try mod.function("tf_hy4_add32"),
 +            .rank_sum_fn = try mod.function("tf_hy4_rank_sum"),
              .addb_fn = try mod.function("tf_hy4_addb"),
 +            .add_bf16_fn = try mod.function("tf_hy4_add_bf16"),
++            .combine_add_fn = try mod.function("tf_hy4_combine_add"),
 +            .rank_sum_bf16_fn = try mod.function("tf_hy4_rank_sum_bf16"),
              .own_fn = try mod.function("tf_hy4_own"),
              .window_fn = try mod.function("tf_hy4_window"),
              .put_fn = try mod.function("tf_hy4_put"),
-@@ -90,16 +133,58 @@ pub const Kernels = struct {
+@@ -90,16 +139,59 @@ pub const Kernels = struct {
              .idx_tokens = try mod.function("tf_hy4_idx_tokens"),
              .layernorm = try mod.function("tf_hy4_layernorm"),
              .dsa_scores = try mod.function("tf_hy4_dsa_scores"),
 +            .dsa_scores_v2 = try mod.function("tf_hy4_dsa_scores_v2"),
              .dsa_select = try mod.function("tf_hy4_dsa_select"),
++            .dsa_select_fast = try mod.function("tf_hy4_dsa_select_fast"),
 +            .mla_causal_v2 = try mod.function("tf_hy4_mla_causal_v2"),
 +            .mla_sparse_v2 = try mod.function("tf_hy4_mla_sparse_v2"),
 +            .mla_decode_causal_split = try mod.function("tf_hy4_mla_decode_causal_split"),
@@ -4024,7 +4441,7 @@ index 808097e..af2f1ce 100644
      }
  
      pub fn unload(k: *Kernels) void {
-@@ -122,6 +207,62 @@ pub const Kernels = struct {
+@@ -122,6 +214,62 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.expand, .{ .grid = .{ .x = @intCast(heads), .y = 256 / 16, .z = cdiv(rows, rb) }, .block = .{ .x = 128 } }, s, &a);
      }
  
@@ -4087,7 +4504,7 @@ index 808097e..af2f1ce 100644
      /// The chunks' partials merged with the per-head sink (fp32 [heads]) into out [rows][heads][512] bf16.
      pub fn mergeSink(k: *const Kernels, s: Stream, p: cuda.mla.Partials, sink: u64, out: u64, rows: usize, heads: usize, nch: usize) !void {
          var a: Args = .{};
-@@ -137,12 +278,82 @@ pub const Kernels = struct {
+@@ -137,16 +285,91 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.layernorm, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4167,10 +4584,20 @@ index 808097e..af2f1ce 100644
 +        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows_t * cols_t) }, .block = .{ .x = 256 }, .shared = fp8_gemm_shared }, s, &a);
 +    }
 +
++    /// tf_hy4_dsa_select_fast's candidate buffer holds the top-k and one 2,048-score tile (4,096 entries).
++    pub const fast_select_max_topk: usize = 2048;
++
      pub fn dsaSelect(k: *const Kernels, s: Stream, scores: u64, tok: u64, cnt: u64, rows: usize, nk: usize, pos: u64, topk: usize) !void {
++        if (rows == 0) return;
          var a: Args = .{};
          inline for (.{ scores, tok, cnt, i64of(nk), pos, @as(c_int, @intCast(topk)) }) |v| a.add(v);
-@@ -175,6 +386,138 @@ pub const Kernels = struct {
+-        try cuda.launch.launch(k.dsa_select, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
++        const fast = k.fast_select and topk >= 1 and topk <= fast_select_max_topk;
++        try cuda.launch.launch(if (fast) k.dsa_select_fast else k.dsa_select, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
+     }
+ 
+     pub fn rmsNorm(k: *const Kernels, s: Stream, x: u64, xs: usize, w: u64, out: u64, os: usize, rows: usize, n: usize, eps: f32) !void {
+@@ -175,6 +398,138 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.norm16, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4309,7 +4736,7 @@ index 808097e..af2f1ce 100644
      /// out [rows] fp32 rows os apart += bias (bf16 [n]).
      pub fn bias(k: *const Kernels, s: Stream, out: u64, os: usize, b: u64, rows: usize, n: usize) !void {
          var a: Args = .{};
-@@ -196,6 +539,16 @@ pub const Kernels = struct {
+@@ -196,6 +551,16 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.add32_fn, .{ .grid = .{ .x = cdiv(n, 256) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4326,7 +4753,7 @@ index 808097e..af2f1ce 100644
      /// Expert parallel picks: this rank's experts lo..lo+count renumbered from 0, the others to `count` at weight 0.
      pub fn own(k: *const Kernels, s: Stream, picks: u64, wts: u64, n: usize, lo: usize, count: usize) !void {
          var a: Args = .{};
-@@ -266,6 +619,13 @@ pub const Kernels = struct {
+@@ -266,6 +631,13 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.dfly_tokens, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4340,7 +4767,7 @@ index 808097e..af2f1ce 100644
      /// a fp32 += b bf16 over n values.
      pub fn addb(k: *const Kernels, s: Stream, x: u64, b: u64, n: usize) !void {
          var a: Args = .{};
-@@ -273,6 +633,95 @@ pub const Kernels = struct {
+@@ -273,6 +645,103 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.addb_fn, .{ .grid = .{ .x = cdiv(n, 256) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4352,6 +4779,14 @@ index 808097e..af2f1ce 100644
 +        var a: Args = .{};
 +        inline for (.{ x, b, i64of(n) }) |v| a.add(v);
 +        try cuda.launch.launch(k.add_bf16_fn, .{ .grid = .{ .x = cdiv(work, 128) }, .block = .{ .x = 128 } }, s, &a);
++    }
++
++    /// out [rows][dims] bf16 = bf16(bf16(sum_k w[r][k] y[r][k]) + add[r]): moe_glue's combine then addBf16, one pass.
++    pub fn combineAdd(k: *const Kernels, s: Stream, y: u64, w: u64, add: u64, out: u64, rows: usize, slots: usize, dims: usize) !void {
++        if (rows == 0 or dims == 0) return;
++        var a: Args = .{};
++        inline for (.{ y, w, add, out, @as(c_int, @intCast(slots)), @as(c_int, @intCast(dims)) }) |v| a.add(v);
++        try cuda.launch.launch(k.combine_add_fn, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(dims, 256) }, .block = .{ .x = 256 } }, s, &a);
 +    }
 +
 +    /// out [n] bf16 = bf16(sum_{r=0..world-1} fp32(all[r * n ..][0..n])) in strict rank order (left-associated fp32).
@@ -4436,7 +4871,7 @@ index 808097e..af2f1ce 100644
      /// out [rows][I] bf16 = silu(gate) up from gu [rows][2I] fp32 (gate first), clamped at limit (0: none).
      pub fn swiglu(k: *const Kernels, s: Stream, gu: u64, out: u64, rows: usize, inter: usize, limit: f32) !void {
          var a: Args = .{};
-@@ -280,6 +729,31 @@ pub const Kernels = struct {
+@@ -280,6 +749,31 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.swiglu_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4468,7 +4903,7 @@ index 808097e..af2f1ce 100644
      /// Sigmoid routing: ids i32 and weights fp32 [rows][topk] from logits fp32 [rows][experts] and the fp32 bias.
      pub fn route(k: *const Kernels, s: Stream, logits: u64, b: u64, ids: u64, wts: u64, rows: usize, experts: usize, topk: usize, scale: f32) !void {
          var a: Args = .{};
-@@ -287,25 +761,87 @@ pub const Kernels = struct {
+@@ -287,25 +781,87 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.route_fn, .{ .grid = .{ .x = cdiv(rows, 128) }, .block = .{ .x = 128 } }, s, &a);
      }
  
@@ -4564,7 +4999,7 @@ index 808097e..af2f1ce 100644
  
      /// Engram's normed rows e [rows][16][96] bf16 from hash ids, an fp8 table with row scales or a bf16 table.
 diff --git a/zig/src/families/hy4_flash/dfly.zig b/zig/src/families/hy4_flash/dfly.zig
-index 1a961d0..deaab62 100644
+index 1a961d0..a0b9265 100644
 --- a/zig/src/families/hy4_flash/dfly.zig
 +++ b/zig/src/families/hy4_flash/dfly.zig
 @@ -6,15 +6,13 @@ const engine = @import("engine.zig");
@@ -4657,8 +5092,16 @@ index 1a961d0..deaab62 100644
          const layers = try gpa.alloc(Layer, kv_layers.len);
          errdefer gpa.free(layers);
          for (layers, kv_layers, 0..) |*L, kv, i| {
-@@ -45,32 +98,48 @@ pub const Draft = struct {
-                 .attn = try engine.loadAttn(l, p ++ "{d}.self_attn.", .{i}, (try l.tensor(p ++ "{d}.self_attn.learnable_sink_param", .{i})).dim(0), false, q_rank, hd),
+@@ -42,35 +95,55 @@ pub const Draft = struct {
+             const inter_all = gate.dim(0);
+             const inter = inter_all / l.world;
+             L.* = .{
+-                .attn = try engine.loadAttn(l, p ++ "{d}.self_attn.", .{i}, (try l.tensor(p ++ "{d}.self_attn.learnable_sink_param", .{i})).dim(0), false, q_rank, hd),
++                .attn = blk: {
++                    var at = try engine.loadAttn(l, p ++ "{d}.self_attn.", .{i}, (try l.tensor(p ++ "{d}.self_attn.learnable_sink_param", .{i})).dim(0), false, q_rank, hd);
++                    at.draft = true; // no indexer of its own: below the recall budget's snapshot it attends densely
++                    break :blk at;
++                },
                  .in_norm = try l.w(p ++ "{d}.input_layernorm.weight", .{i}),
                  .post_norm = try l.w(p ++ "{d}.post_attention_layernorm.weight", .{i}),
 -                .gate_up = try gateUp(l, gate.bytes, (try l.tensor(p ++ "{d}.mlp.up_proj.weight", .{i})).bytes, inter_all, l.rank * inter, inter, hd),
@@ -4713,7 +5156,7 @@ index 1a961d0..deaab62 100644
          };
      }
  
-@@ -89,111 +158,269 @@ pub const Draft = struct {
+@@ -89,111 +162,269 @@ pub const Draft = struct {
      }
  
      /// Gate rows lo..lo+n then up rows lo..lo+n as one lane weight: its outputs [gate | up], as swiglu reads them.
@@ -5035,7 +5478,7 @@ index 1a961d0..deaab62 100644
          }
          return d.out;
 diff --git a/zig/src/families/hy4_flash/engine.zig b/zig/src/families/hy4_flash/engine.zig
-index 734e627..d13add5 100644
+index 734e627..695e09a 100644
 --- a/zig/src/families/hy4_flash/engine.zig
 +++ b/zig/src/families/hy4_flash/engine.zig
 @@ -5,6 +5,9 @@ const core = @import("core");
@@ -5096,7 +5539,16 @@ index 734e627..d13add5 100644
  
  pub const Model = struct {
      gpa: std.mem.Allocator,
-@@ -126,6 +139,18 @@ pub const Model = struct {
+@@ -114,6 +127,8 @@ pub const Model = struct {
+     pos: u64 = 0,
+     /// pos[0] + 3: the indexer's selection then sees each row's own group, complete or not.
+     pos3: u64 = 0,
++    /// pos[0] + this rank's first row of a split step (index.split): its block's rows are at pos_split[0] + r.
++    pos_split: u64 = 0,
+     /// The embedding table on the device and the step's token ids (the streams start as copies of their rows).
+     table: u64 = 0,
+     ids: u64 = 0,
+@@ -126,6 +141,18 @@ pub const Model = struct {
      /// Decode steps replayed as CUDA graphs, one a count of the full layers' 512-key chunks (null: not captured).
      graphs: []?Graph = &.{},
      use_graphs: bool = true,
@@ -5115,7 +5567,7 @@ index 734e627..d13add5 100644
      /// false: sparse layers attend densely past the recall budget too (checks the indexer against it).
      use_index: bool = true,
      /// DFly's view of the target's indexer: the last step's recalled lists for its draft layers' target layers.
-@@ -140,14 +165,86 @@ pub const Model = struct {
+@@ -140,14 +167,137 @@ pub const Model = struct {
      group: ?*const cuda.tp_group.Group = null,
      rank: usize = 0,
      world: usize = 1,
@@ -5134,6 +5586,53 @@ index 734e627..d13add5 100644
 +    ev_join: ?cuda.Event = null,
 +    /// TF_HY4_ROCE_FAST mask (native.zig): bit 0 per-rail RoCE proxy threads, bit 1 fused RoCE gather/sum/epilogue.
 +    roce_fast: u8 = 0,
++    /// TF_HY4_INDEX_SPLIT (native.zig, agreed): a prompt step's DSA indexer rows split across the ranks (index.split).
++    index_split: bool = false,
++    /// TF_HY4_COMBINE_FIX (native.zig, agreed): prompt rows skip the one-expert combine (bf16(fma(1, y, 0)) = y, up to
++    /// the sign of zero) and fold the shared expert's add into the routed combine (tf_hy4_combine_add, bit-exact).
++    combine_fix: bool = false,
++    /// TF_HY4_SEQ_PARALLEL (native.zig, agreed; enableSeqParallel): sequence-parallel prompt steps. A step of at least
++    /// seq_min_rows rows whose last row alone is wanted keeps the hyper-connection streams cut by rows across the
++    /// ranks: blocks of per = ceil(n / world) rows in rank order, the last ones padded with zero rows (index.split's
++    /// and vLLM sp_shard's blocks). Each TP sum becomes a reduce-scatter onto the block, hc_post / hc_pre / the norms
++    /// run on the block, and the normed sublayer input is all-gathered in place before the projections.
++    seq_parallel: bool = false,
++    seq_min_rows: usize = 1024,
++    /// The step at hand's block: rows a rank's streams hold (0: rows replicated, every path as before), its first row.
++    sp_per: usize = 0,
++    sp_lo: usize = 0,
++
++    /// TF_HY4_SEQ_PARALLEL where every TP sum feeds hc_post directly (no Engram, no post-sum norms: Hy4 770B).
++    pub fn enableSeqParallel(m: *Model, on: bool) bool {
++        m.seq_parallel = false;
++        if (!on or m.world < 2 or m.group == null) return false;
++        for (m.layers, 0..) |*L, i| {
++            if (m.c.engram[i] or L.attn.post_norm != 0) return false;
++            switch (L.mlp) {
++                .dense => |dm| if (dm.norm != 0) return false,
++                .moe => |e| if (e.norm != 0) return false,
++            }
++        }
++        m.seq_parallel = true;
++        return true;
++    }
++
++    /// Whether a step of `n` rows runs sequence parallel: a prompt step whose last row alone is wanted, wide enough
++    /// that every rank's block holds a real row (the same on every rank: n, last and the agreed gate).
++    fn seqStep(m: *const Model, n: usize, last: bool) bool {
++        if (!m.seq_parallel or !last or n < m.seq_min_rows or m.world < 2) return false;
++        const per = (n + m.world - 1) / m.world;
++        return n > (m.world - 1) * per;
++    }
++
++    /// A TP sum's source rows [n][d] bf16: under SP the padded world * sp_per rows, the pad rows zero.
++    fn sumBuf(m: *Model, n: usize, d: usize) !u64 {
++        if (m.sp_per == 0) return m.buf(n * d * 2);
++        const rows = m.sp_per * m.world;
++        const p = try m.buf(rows * d * 2);
++        if (rows > n) try (cuda.DeviceBuffer{ .d = m.d, .ptr = p + n * d * 2, .len = (rows - n) * d * 2, .borrowed = true }).fill8(0, m.s.handle);
++        return p;
++    }
 +
 +    fn fastRoce(m: *const Model, p: u64, bytes: usize) ?cuda.roce.FastRegion {
 +        if ((m.roce_fast & 2) == 0 or m.nccl_rank_sum_ref or (p & 15) != 0) return null;
@@ -5199,6 +5698,10 @@ index 734e627..d13add5 100644
 +    }
 +
 +    pub fn sumBf16HcPost(m: *Model, x: u64, p: u64, post: u64, rows: usize, d: usize) !void {
++        if (m.sp_per != 0) { // `p` from sumBuf: this rank's block of the sum, then its streams' update
++            try m.group.?.reduceScatterBf16(m.s, p, m.sp_per * d);
++            return m.k.k.hcPost(m.s, x, p + m.sp_lo * d * 2, post, m.sp_per, d);
++        }
 +        if ((d & 7) == 0 and ((x | post) & 15) == 0) {
 +            if (m.fastRoce(p, rows * d * 2)) |fr| return m.k.k.roceSumHcPost(m.s, fr, x, p, post, rows, d, m.k.roce_max_grid);
 +        }
@@ -5207,7 +5710,7 @@ index 734e627..d13add5 100644
      }
  
      /// Every layer of `c` from `ck` onto the device; `heads` the Engram head sizes by layer id (config.json).
-@@ -155,8 +252,12 @@ pub const Model = struct {
+@@ -155,8 +305,12 @@ pub const Model = struct {
          const c = cfg.text;
          const rank = if (group) |g| g.rank else 0;
          const world = if (group) |g| g.world else 1;
@@ -5222,19 +5725,20 @@ index 734e627..d13add5 100644
          errdefer m.close();
          const l: Loader = .{ .gpa = gpa, .d = d, .ck = ck, .bufs = &m.weights, .rank = rank, .world = world, .s = s, .packer = &k.packer, .context = context };
          m.embed = (try l.tensor("model.embed_tokens.weight", .{})).bytes;
-@@ -189,8 +290,9 @@ pub const Model = struct {
+@@ -189,8 +343,10 @@ pub const Model = struct {
          m.table = try l.up(m.embed);
          m.ids = try l.zeros(context * 4);
          m.anchor = try l.zeros(c.hidden * 2);
 -        m.pos = try l.zeros(4);
 -        m.pos3 = try l.zeros(4);
-+        const pos_pair = try l.zeros(8);
++        const pos_pair = try l.zeros(16);
 +        m.pos = pos_pair;
 +        m.pos3 = pos_pair + 4;
++        m.pos_split = pos_pair + 8;
          const ones = try gpa.alloc(f32, context);
          defer gpa.free(ones);
          @memset(ones, 1);
-@@ -200,7 +302,24 @@ pub const Model = struct {
+@@ -200,7 +356,24 @@ pub const Model = struct {
          return m;
      }
  
@@ -5259,7 +5763,7 @@ index 734e627..d13add5 100644
          for (m.graphs) |*g| if (g.*) |*x| x.exec.deinit();
          m.gpa.free(m.graphs);
          for (m.scratch.items) |*b| b.free();
-@@ -226,9 +345,19 @@ pub const Model = struct {
+@@ -226,9 +399,19 @@ pub const Model = struct {
                  return .{ .d = m.d, .ptr = b.ptr + m.used.at, .len = n, .borrowed = true };
              }
          }
@@ -5280,7 +5784,7 @@ index 734e627..d13add5 100644
          m.used = .{ .block = m.scratch.items.len - 1, .at = len };
          return .{ .d = m.d, .ptr = b.ptr, .len = n, .borrowed = true };
      }
-@@ -244,12 +373,39 @@ pub const Model = struct {
+@@ -244,12 +427,39 @@ pub const Model = struct {
          return (try m.take(n)).ptr;
      }
  
@@ -5320,7 +5824,7 @@ index 734e627..d13add5 100644
      /// Profiling: the stream's work so far charged to part `p` (a synchronize when on).
      fn mark(m: *Model, p: usize, t: *i96) !void {
          const io = m.prof orelse return;
-@@ -275,10 +431,11 @@ pub const Model = struct {
+@@ -275,10 +485,11 @@ pub const Model = struct {
          errdefer m.tokens.shrinkRetainingCapacity(p0);
          try m.inputs(ids, p0);
          const rows = if (last) 1 else n;
@@ -5333,7 +5837,7 @@ index 734e627..d13add5 100644
          try cuda.memory.download(m.d, toks, std.mem.sliceAsBytes(out[0..rows]));
          if (logits) |full| try m.gatherLogits(rows, full);
      }
-@@ -292,41 +449,66 @@ pub const Model = struct {
+@@ -292,41 +503,66 @@ pub const Model = struct {
              const dev = try m.buf(all.len * 4);
              try g.allGather(m.s, m.local, dev, rows * vl * 4);
              try m.s.synchronize();
@@ -5405,7 +5909,7 @@ index 734e627..d13add5 100644
              m.reset();
              try cuda.graph.beginCapture(m.s, .relaxed);
              const out = ctx.run(m) catch |e| {
-@@ -338,12 +520,52 @@ pub const Model = struct {
+@@ -338,12 +574,52 @@ pub const Model = struct {
              defer g.deinit();
              const exec = try g.instantiate();
              try exec.upload(m.s);
@@ -5461,7 +5965,7 @@ index 734e627..d13add5 100644
          m.used = g.used;
          return g;
      }
-@@ -356,10 +578,15 @@ pub const Model = struct {
+@@ -356,10 +632,23 @@ pub const Model = struct {
                  return .{ .d = mm.d, .ptr = p, .len = len, .borrowed = true };
              }
          }.of;
@@ -5477,57 +5981,117 @@ index 734e627..d13add5 100644
 +            try view(m, m.pos, 4).upload(0, std.mem.sliceAsBytes(pos_h[0..1]));
 +            try view(m, m.pos3, 4).upload(0, std.mem.sliceAsBytes(pos_h[1..2]));
 +        }
++        if (index.split(m, n)) |sp| {
++            const at = [1]i32{@intCast(p0 + sp.lo)};
++            if (m.fast_round) {
++                try view(m, m.pos_split, 4).uploadAsync(0, std.mem.sliceAsBytes(&at), m.s.handle);
++            } else {
++                try view(m, m.pos_split, 4).upload(0, std.mem.sliceAsBytes(&at));
++            }
++        }
          if (m.eg.layers == 0) return;
          const hash = try m.gpa.alloc(i32, n * engram.heads);
          defer m.gpa.free(hash);
-@@ -420,68 +647,171 @@ pub const Model = struct {
+@@ -400,16 +689,31 @@ pub const Model = struct {
+         m.reset();
+         const c = m.c;
+         const hd: usize = c.hidden;
+-        m.x = try m.buf(n * c.hc * hd * 2);
+-        try m.k.embed.bf16Copies(m.s, m.ids, m.table, m.x, n, hd, c.hc);
++        const seq = m.seqStep(n, last);
++        m.sp_per = if (seq) (n + m.world - 1) / m.world else 0;
++        m.sp_lo = if (seq) m.rank * m.sp_per else 0;
++        defer {
++            m.sp_per = 0;
++            m.sp_lo = 0;
++        }
++        // the rows this rank's streams hold (every row, or its block), the real ones among them, the gathered rows
++        const xr: usize = if (seq) m.sp_per else n;
++        const mine: usize = if (seq) @min(m.sp_per, n - m.sp_lo) else n;
++        const n_pad: usize = if (seq) m.sp_per * m.world else n;
++        m.x = try m.buf(xr * c.hc * hd * 2);
++        try m.k.embed.bf16Copies(m.s, m.ids + m.sp_lo * 4, m.table, m.x, mine, hd, c.hc);
++        if (mine < xr) try (cuda.DeviceBuffer{ .d = m.d, .ptr = m.x + mine * c.hc * hd * 2, .len = (xr - mine) * c.hc * hd * 2, .borrowed = true }).fill8(0, m.s.handle);
+         var stage: []const u8 = "embed";
+         var at: usize = 0;
+         errdefer std.log.err("hy4 step: failed in layer {d}'s {s} ({d} rows at {d})", .{ at, stage, n, p0 });
+         var t: i96 = if (m.prof) |io| std.Io.Clock.awake.now(io).toNanoseconds() else 0;
+         try m.mark(3, &t);
+         if (c.is_v4) {
+-            m.shared_tok = try m.buf(n * c.index_topk * 4);
+-            m.shared_cnt = try m.buf(n * 4);
++            // the step's lists, kept across its layers (the shared layers read the last full layer's); a split step's
++            // hold world blocks of ceil(n / world) rows, so its all-gathers land in place (rows n.. are padding)
++            const list_rows = if (index.split(m, n)) |sp| m.world * sp.per else n;
++            m.shared_tok = try m.buf(list_rows * c.index_topk * 4);
++            m.shared_cnt = try m.buf(list_rows * 4);
+         }
+         const kept = m.used; // a layer's scratch is taken back at its end: a step holds one layer's at a time
+         for (m.layers, 0..) |*L, i| {
+@@ -420,117 +724,327 @@ pub const Model = struct {
              if (c.engram[i]) try m.engramAdd(if (L.engram) |*e| e else null, n);
              try m.mark(0, &t);
              stage = "attention";
 -            const h = try m.buf(n * hd * 2);
-+            const hc_pb = hy4.Kernels.hcPartBytes(n, hd);
-+            const fuse_hc = m.glue.hc and hc_pb > 0;
-+            const h = if (fuse_hc) 0 else try m.buf(n * hd * 2);
-             const post = try m.buf(n * c.hc * 4);
+-            const post = try m.buf(n * c.hc * 4);
 -            try m.k.k.hcPre(m.s, m.x, L.hc_attn, h, post, n, hd, c.eps, hc_eps, hc_magnitude);
-+            const hc_part = if (hc_pb > 0) try m.buf(hc_pb) else 0;
-             const hn = try m.buf(n * hd * 2);
+-            const hn = try m.buf(n * hd * 2);
 -            try m.k.k.rmsNorm16(m.s, h, hd, L.in_norm, hn, hd, n, hd, c.eps);
 -            try m.k.k.hcPost(m.s, m.x, try m.attend(&L.attn, m.cache[i], hn, m.pos, p0, n), post, n, hd);
++            // a block takes the wide hc_pre (no split-K parts) as the whole step does: its rows' bits then match
++            const hc_pb = if (seq) 0 else hy4.Kernels.hcPartBytes(xr, hd);
++            const fuse_hc = m.glue.hc and hc_pb > 0;
++            const h = if (fuse_hc) 0 else try m.buf(xr * hd * 2);
++            const post = try m.buf(xr * c.hc * 4);
++            const hc_part = if (hc_pb > 0) try m.buf(hc_pb) else 0;
++            const hn = try m.buf(n_pad * hd * 2);
++            const hn_mine = hn + m.sp_lo * hd * 2; // this rank's block of the gathered rows (hn itself when replicated)
 +            if (fuse_hc) {
-+                try m.k.k.hcPreNorm(m.s, m.x, L.hc_attn, L.in_norm, hn, post, hc_part, n, hd, c.eps, hc_eps, hc_magnitude);
++                try m.k.k.hcPreNorm(m.s, m.x, L.hc_attn, L.in_norm, hn_mine, post, hc_part, xr, hd, c.eps, hc_eps, hc_magnitude);
 +            } else {
-+                try m.k.k.hcPre(m.s, m.x, L.hc_attn, h, post, hc_part, n, hd, c.eps, hc_eps, hc_magnitude);
-+                if (m.attn_proj != 0 and n <= 8) {
-+                    try m.k.k.rmsNorm16Vec(m.s, h, hd, L.in_norm, hn, hd, n, hd, c.eps);
++                try m.k.k.hcPre(m.s, m.x, L.hc_attn, h, post, hc_part, xr, hd, c.eps, hc_eps, hc_magnitude);
++                if (m.attn_proj != 0 and xr <= 8) {
++                    try m.k.k.rmsNorm16Vec(m.s, h, hd, L.in_norm, hn_mine, hd, xr, hd, c.eps);
 +                } else {
-+                    try m.k.k.rmsNorm16(m.s, h, hd, L.in_norm, hn, hd, n, hd, c.eps);
++                    try m.k.k.rmsNorm16(m.s, h, hd, L.in_norm, hn_mine, hd, xr, hd, c.eps);
 +                }
 +            }
++            if (seq) try m.group.?.allGatherNccl(m.s, hn_mine, hn, xr * hd * 2); // in place: send = recv + rank * bytes
 +            try m.attendHcPost(&L.attn, m.cache[i], hn, m.pos, p0, n, post);
              try m.mark(1, &t);
              stage = "mlp";
 -            const h2 = try m.buf(n * hd * 2);
-+            const h2 = if (fuse_hc) 0 else try m.buf(n * hd * 2);
-             const post2 = try m.buf(n * c.hc * 4);
+-            const post2 = try m.buf(n * c.hc * 4);
 -            try m.k.k.hcPre(m.s, m.x, L.hc_ffn, h2, post2, n, hd, c.eps, hc_eps, hc_magnitude);
-             const hn2 = try m.buf(n * hd * 2);
+-            const hn2 = try m.buf(n * hd * 2);
 -            try m.k.k.rmsNorm16(m.s, h2, hd, L.post_norm, hn2, hd, n, hd, c.eps);
 -            try m.k.k.hcPost(m.s, m.x, try m.mlp(&L.mlp, hn2, n), post2, n, hd);
++            const h2 = if (fuse_hc) 0 else try m.buf(xr * hd * 2);
++            const post2 = try m.buf(xr * c.hc * 4);
++            const hn2 = try m.buf(n_pad * hd * 2);
++            const hn2_mine = hn2 + m.sp_lo * hd * 2;
 +            if (fuse_hc) {
-+                try m.k.k.hcPreNorm(m.s, m.x, L.hc_ffn, L.post_norm, hn2, post2, hc_part, n, hd, c.eps, hc_eps, hc_magnitude);
++                try m.k.k.hcPreNorm(m.s, m.x, L.hc_ffn, L.post_norm, hn2_mine, post2, hc_part, xr, hd, c.eps, hc_eps, hc_magnitude);
 +            } else {
-+                try m.k.k.hcPre(m.s, m.x, L.hc_ffn, h2, post2, hc_part, n, hd, c.eps, hc_eps, hc_magnitude);
-+                try m.k.k.rmsNorm16(m.s, h2, hd, L.post_norm, hn2, hd, n, hd, c.eps);
++                try m.k.k.hcPre(m.s, m.x, L.hc_ffn, h2, post2, hc_part, xr, hd, c.eps, hc_eps, hc_magnitude);
++                try m.k.k.rmsNorm16(m.s, h2, hd, L.post_norm, hn2_mine, hd, xr, hd, c.eps);
 +            }
++            if (seq) try m.group.?.allGatherNccl(m.s, hn2_mine, hn2, xr * hd * 2);
 +            try m.mlpHcPost(&L.mlp, hn2, n, post2);
              try m.mark(2, &t);
          }
          stage = "head";
          const rows = if (last) 1 else n;
-         const xs = m.x + (n - rows) * c.hc * hd * 2;
+-        const xs = m.x + (n - rows) * c.hc * hd * 2;
 -        const h = try m.buf(rows * hd * 2);
 -        try m.k.k.hcHead(m.s, xs, m.head, h, rows, hd, c.eps, hc_eps);
++        var xs = m.x + (n - rows) * c.hc * hd * 2;
++        if (seq) { // the last row's streams from the rank whose block holds it (seqStep: last, so one row)
++            const owner = (n - 1) / m.sp_per;
++            const row = try m.buf(c.hc * hd * 2);
++            try m.group.?.broadcast(m.s, m.x + ((n - 1) - owner * m.sp_per) * c.hc * hd * 2, row, c.hc * hd * 2, owner);
++            xs = row;
++        }
 +        const head_pb = hy4.Kernels.hcHeadPartBytes(rows, hd);
 +        const fuse_head = m.glue.hc and head_pb > 0;
 +        const h = if (fuse_head) 0 else try m.buf(rows * hd * 2);
@@ -5683,9 +6247,13 @@ index 734e627..d13add5 100644
          try m.mark(4, &t);
          const keys = p0 + n;
          const win: usize = c.window;
-@@ -490,47 +820,140 @@ pub const Model = struct {
+         const recall: usize = c.index_topk; // the indexer runs once the keys outgrow it
+         if (a.idx) |ix| try index.keys(m, ix, x, pos, a.inv_freq, n);
          if (a.dsa_idx) |ix| try index.dsaKeys(m, ix, x, pos, a.inv_freq, n);
-         const dsa_indexed = c.is_v4 and !a.sliding and list == null and keys > recall and m.use_index;
+-        const dsa_indexed = c.is_v4 and !a.sliding and list == null and keys > recall and m.use_index;
++        // A DFly layer (a.draft) has no indexer and no list of this step: m.shared_tok/m.shared_cnt are the last
++        // target step's scratch, which the drafter's own buffers have since overwritten. It attends causally instead.
++        const dsa_indexed = c.is_v4 and !a.sliding and !a.draft and list == null and keys > recall and m.use_index;
          const indexed = (a.idx != null and keys > recall and m.use_index) or dsa_indexed;
 -        const nch: usize = if (list) |li| (li.w + 511) / 512 else if (a.sliding) (win + 511) / 512 else if (indexed) recall / 512 else (keys + 511) / 512;
 -        const part: cuda.mla.Partials = .{ .po = try m.zeros(nch * n * H * 512 * 4), .pm = try m.zeros(nch * n * H * 4), .pl = try m.zeros(nch * n * H * 4) };
@@ -5810,7 +6378,7 @@ index 734e627..d13add5 100644
 -        const out = try m.buf(n * hd * 2);
 -        if (a.post_norm != 0) try k.rmsNorm(m.s, po, hd, a.post_norm, out, hd, n, hd, c.eps) else try k.castRows(m.s, po, hd, out, hd, n, hd);
 -        return out;
-+        const po = try m.buf(n * hd * 2);
++        const po = try m.sumBuf(n, hd); // under SP: padded rows for the reduce-scatter
 +        if (fast_proj) {
 +            try k.fp8M8(m.s, o, H * 256, a.o, cuda.qmmf.slices(a.o), po, n, .bf16);
 +        } else {
@@ -5852,11 +6420,12 @@ index 734e627..d13add5 100644
  
      /// x [n][d] bf16 through `t` on the picks (`per` a row) into bf16 [n][d] weighted by `wts`.
 -    fn grouped(m: *Model, t_: cuda.experts.Layer, x: u64, picks: u64, wts: u64, n: usize, per: usize, skip: i32) !u64 {
-+    fn grouped(m: *Model, t_: cuda.experts.Layer, x: u64, picks: u64, wts: u64, n: usize, per: usize, skip: i32, split_slices: usize) !u64 {
++    /// `add` (0: none): bf16 [n][d] rows added to the result as addBf16 would (TF_HY4_COMBINE_FIX's folded shared add).
++    fn grouped(m: *Model, t_: cuda.experts.Layer, x: u64, picks: u64, wts: u64, n: usize, per: usize, skip: i32, split_slices: usize, add: u64) !u64 {
          var t = t_;
          if (skip >= 0) t.experts += 1; // the other ranks' picks, planned as one more expert and skipped
          const pairs = n * per;
-@@ -538,13 +961,25 @@ pub const Model = struct {
+@@ -538,68 +1052,156 @@ pub const Model = struct {
          const tile: usize = if (is_dec) 16 else cuda.experts.promptTile(.nvfp4);
          const items = cuda.grouped.maxItems(pairs, t.experts, tile);
          const wide = pairs > cuda.grouped.small;
@@ -5868,7 +6437,10 @@ index 734e627..d13add5 100644
          try m.k.router.route(m.s, picks, pairs, t.experts, tile, plan);
          const act = try m.buf(pairs * t.width * 2);
 -        const y = try m.zeros(pairs * t.dims * 2);
-+        const y = if (skip < 0) try m.buf(pairs * t.dims * 2) else try m.zeros(pairs * t.dims * 2);
++        // TF_HY4_COMBINE_FIX: one expert at weight 1 on prompt rows (the shared expert, the dense MLP) leaves y as the
++        // output; the combine would write bf16(fma(1, y, 0)) = y (but -0 as +0), so y goes in a sum-sized buffer
++        const direct = m.combine_fix and !is_dec and per == 1 and wts == m.ones and skip < 0 and add == 0;
++        const y = if (direct) try m.sumBuf(n, t.dims) else if (skip < 0) try m.buf(pairs * t.dims * 2) else try m.zeros(pairs * t.dims * 2);
          const g: cuda.experts.Grouped = .{ .nvfp4 = &m.k.x };
          if (is_dec) {
 -            try g.decode(m.s, .up, .{ .x = x, .stride = t.dims, .slots = per }, t, plan, act, items, pairs, tile, skip);
@@ -5885,7 +6457,15 @@ index 734e627..d13add5 100644
              try g.decode(m.s, .down_bf16, .{ .x = act, .stride = t.width }, t, plan, y, items, pairs, tile, skip);
          } else {
              try g.prompt(m.s, .up, .{ .x = x, .stride = t.dims, .slots = per }, t, plan, act, items, pairs, tile, skip);
-@@ -555,51 +990,118 @@ pub const Model = struct {
+             try g.prompt(m.s, .down_bf16, .{ .x = act, .stride = t.width }, t, plan, y, items, pairs, tile, skip);
+         }
+-        const out = try m.buf(n * t.dims * 2);
+-        try m.k.glue.combine(m.s, y, .bf16, wts, out, .bf16, n, per, t.dims);
++        if (direct) return y;
++        const out = try m.sumBuf(n, t.dims); // a sum's source (routed, shared, dense): padded under SP
++        if (add != 0) {
++            try m.k.k.combineAdd(m.s, y, wts, add, out, n, per, t.dims);
++        } else try m.k.glue.combine(m.s, y, .bf16, wts, out, .bf16, n, per, t.dims);
          return out;
      }
  
@@ -5896,7 +6476,7 @@ index 734e627..d13add5 100644
 +    /// when the layer loaded `sp`'s slices (TF_HY4_SHARED_SPLIT).
 +    fn one(m: *Model, t: cuda.experts.Layer, sp: splitk.Tables, x: u64, n: usize) !u64 {
 +        if (sp.slices > 1 and n <= splitk.max_rows) return m.oneSplit(t, sp, x, n);
-+        return m.grouped(t, x, try m.zeros(n * 4), m.ones, n, 1, -1, 1);
++        return m.grouped(t, x, try m.zeros(n * 4), m.ones, n, 1, -1, 1, 0);
      }
  
 -    fn mlp(m: *Model, p: *const Mlp, x: u64, n: usize) !u64 {
@@ -5989,6 +6569,9 @@ index 734e627..d13add5 100644
 +                if (m.world > 1 and !tp_on) try m.k.k.own(m.s, picks, wts, n * K, m.rank * own, own);
 +                const moe_skip: i32 = if (m.world > 1 and !tp_on) @intCast(own) else -1;
 +                const r_slices = if (tp_on) try moetp.slices(m.moe_tp, e.routed.dims / 32, e.routed.width / X.cols, n) else 1;
++                // TF_HY4_COMBINE_FIX on prompt rows: the shared expert first, its add folded into the routed combine
++                const fold = m.combine_fix and !forked and e.down == null and n > 16;
++                if (fold) shared_y = try m.one(e.shared, e.shared_split, x, n);
 +                const routed = if (e.down) |dn| blk: {
                      const xl_f = try m.buf(n * lat * 4);
                      try m.proj(dn, x, hd, xl_f, n);
@@ -5996,23 +6579,24 @@ index 734e627..d13add5 100644
                      try m.k.k.castRows(m.s, xl_f, lat, xl, lat, n, lat);
 -                    const combined = try m.grouped(e.routed, xl, picks, wts, n, K, if (m.world > 1) @intCast(own) else -1);
 -                    try m.proj(e.up.?, combined, lat, routed, n);
-+                    const combined = try m.grouped(e.routed, xl, picks, wts, n, K, moe_skip, r_slices);
-+                    const up = try m.buf(n * hd * 2);
+-                } else {
+-                    const combined = try m.grouped(e.routed, x, picks, wts, n, K, if (m.world > 1) @intCast(own) else -1);
+-                    try m.k.k.addb(m.s, routed, combined, n * hd);
++                    const combined = try m.grouped(e.routed, xl, picks, wts, n, K, moe_skip, r_slices, 0);
++                    const up = try m.sumBuf(n, hd);
 +                    try m.projBf16(e.up.?, combined, lat, up, n);
 +                    break :blk up;
-+                } else try m.grouped(e.routed, x, picks, wts, n, K, moe_skip, r_slices);
++                } else try m.grouped(e.routed, x, picks, wts, n, K, moe_skip, r_slices, if (fold) shared_y else 0);
 +                if (forked) {
 +                    forked = false;
 +                    try m.s.wait(m.ev_join.?);
-                 } else {
--                    const combined = try m.grouped(e.routed, x, picks, wts, n, K, if (m.world > 1) @intCast(own) else -1);
--                    try m.k.k.addb(m.s, routed, combined, n * hd);
++                } else if (!fold) {
 +                    shared_y = try m.one(e.shared, e.shared_split, x, n);
                  }
 -                try m.k.k.addb(m.s, routed, try m.one(e.shared, x, n), n * hd);
 -                try m.sum(routed, n * hd);
 -                if (e.norm != 0) try m.k.k.rmsNorm(m.s, routed, hd, e.norm, out, hd, n, hd, c.eps) else try m.k.k.castRows(m.s, routed, hd, out, hd, n, hd);
-+                try m.k.k.addBf16(m.s, routed, shared_y, n * hd);
++                if (!fold) try m.k.k.addBf16(m.s, routed, shared_y, n * hd);
 +                if (e.norm == 0) return m.sumBf16HcPost(m.x, routed, post_w, n, hd);
 +                try m.sumBf16(routed, n * hd);
 +                const out = try m.buf(n * hd * 2);
@@ -6191,20 +6775,81 @@ index 4d88835..f6f6550 100644
      _ = @import("tokenizer_test.zig");
  }
 diff --git a/zig/src/families/hy4_flash/index.zig b/zig/src/families/hy4_flash/index.zig
-index 61510a3..39410de 100644
+index 61510a3..b310b53 100644
 --- a/zig/src/families/hy4_flash/index.zig
 +++ b/zig/src/families/hy4_flash/index.zig
-@@ -71,7 +71,11 @@ pub fn dsaRecalled(m: *Model, ix: wt.DsaIndexer, x: u64, qr: u64, pos: u64, inv_
-     const w = try m.buf(n * 32 * 4);
-     try m.proj(ix.hw, x, m.c.hidden, w, n);
-     const scores = try m.buf(n * nk * 4);
--    try k.dsaScores(m.s, q, w, ix.k_cache, pos, scores, n, nk, 1.0 / @sqrt(32.0 * 128.0));
-+    if (m.prefill_v2 != 0 and n >= 8) {
-+        try k.dsaScoresV2(m.s, q, w, ix.k_cache, pos, scores, n, nk, 1.0 / @sqrt(32.0 * 128.0));
+@@ -60,18 +60,62 @@ pub fn dsaKeys(m: *Model, ix: wt.DsaIndexer, x: u64, pos: u64, inv_freq: u64, n:
+     try k.put(m.s, ix.k_cache, rows, pos, n, 128);
+ }
+ 
++/// TF_HY4_INDEX_SPLIT: a step of this many rows or more (a prompt chunk) splits the indexer's rows across the ranks;
++/// decode rows and verify blocks (at most verify_rows) stay whole on every rank, inside their captured graphs.
++pub const split_min_rows: usize = 64;
++
++/// This rank's block of a split step's `n` rows, as GLM's cuda_sparse splits them: blocks of per = ceil(n / world)
++/// rows in rank order, block r at row r * per, so the gathered lists [world * per] hold rows 0..n first and the
++/// padding after; `lo` is clamped to n, and the last blocks may be short (rows < per) or empty (rows 0).
++pub const Split = struct { per: usize, lo: usize, rows: usize };
++
++/// The step's split (the same on every rank: n, the agreed gate and the group), or null to run every row here.
++pub fn split(m: *const Model, n: usize) ?Split {
++    if (!m.index_split or m.group == null or m.world < 2 or n < split_min_rows) return null;
++    const per = (n + m.world - 1) / m.world;
++    const lo = @min(n, m.rank * per);
++    return .{ .per = per, .lo = lo, .rows = @min(n, lo + per) - lo };
++}
++
++/// Rows at pos.. (device i32 pos[0], row r at pos[0] + r) scored over nk keys and selected into tok/cnt [rows].
++/// Every kernel here works a row at a time (qmmf's byte contract for the projections: K slices from the weight's
++/// shape alone; cast, rope and select a block a row; the scorers a warp a row with per-tile accumulators), so a
++/// row's list does not depend on how many rows share the launch: a split's block equals those rows of a whole step.
++fn dsaRows(m: *Model, ix: wt.DsaIndexer, x: u64, qr: u64, pos: u64, inv_freq: u64, nk: usize, rows: usize, v2: bool, tok: u64, cnt: u64) !void {
++    const k = &m.k.k;
++    const qf = try m.buf(rows * 4096 * 4);
++    try m.proj(ix.q, qr, m.c.q_rank, qf, rows);
++    const q = try m.buf(rows * 4096 * 2);
++    try k.castRows(m.s, qf, 4096, q, 4096, rows, 4096);
++    try m.k.mla.rope(m.s, .{ .x = q + 64 * 2, .x_row = 4096, .x_head = 128, .out = q + 64 * 2, .o_row = 4096, .o_head = 128 }, rows, 32, pos, inv_freq, 1.0);
++    const w = try m.buf(rows * 32 * 4);
++    try m.proj(ix.hw, x, m.c.hidden, w, rows);
++    const scores = try m.buf(rows * nk * 4);
++    if (v2) {
++        try k.dsaScoresV2(m.s, q, w, ix.k_cache, pos, scores, rows, nk, 1.0 / @sqrt(32.0 * 128.0));
 +    } else {
-+        try k.dsaScores(m.s, q, w, ix.k_cache, pos, scores, n, nk, 1.0 / @sqrt(32.0 * 128.0));
++        try k.dsaScores(m.s, q, w, ix.k_cache, pos, scores, rows, nk, 1.0 / @sqrt(32.0 * 128.0));
 +    }
-     try k.dsaSelect(m.s, scores, tok, cnt, n, nk, pos, m.c.index_topk);
++    try k.dsaSelect(m.s, scores, tok, cnt, rows, nk, pos, m.c.index_topk);
++}
++
+ /// Hy4 standard DSA indexer: 32 heads, dim 128, ReLU(q.k)*w over nk keys, top-2048 into tok/cnt.
++/// With a split (TF_HY4_INDEX_SPLIT) this rank selects for its block of rows only and NCCL all-gathers the blocks in
++/// place: tok/cnt must be the step's m.shared_tok/m.shared_cnt, which compute() sizes for world * per rows.
+ pub fn dsaRecalled(m: *Model, ix: wt.DsaIndexer, x: u64, qr: u64, pos: u64, inv_freq: u64, nk: usize, n: usize, tok: u64, cnt: u64) !void {
+-    const k = &m.k.k;
+-    const qf = try m.buf(n * 4096 * 4);
+-    try m.proj(ix.q, qr, m.c.q_rank, qf, n);
+-    const q = try m.buf(n * 4096 * 2);
+-    try k.castRows(m.s, qf, 4096, q, 4096, n, 4096);
+-    try m.k.mla.rope(m.s, .{ .x = q + 64 * 2, .x_row = 4096, .x_head = 128, .out = q + 64 * 2, .o_row = 4096, .o_head = 128 }, n, 32, pos, inv_freq, 1.0);
+-    const w = try m.buf(n * 32 * 4);
+-    try m.proj(ix.hw, x, m.c.hidden, w, n);
+-    const scores = try m.buf(n * nk * 4);
+-    try k.dsaScores(m.s, q, w, ix.k_cache, pos, scores, n, nk, 1.0 / @sqrt(32.0 * 128.0));
+-    try k.dsaSelect(m.s, scores, tok, cnt, n, nk, pos, m.c.index_topk);
++    const v2 = m.prefill_v2 != 0 and n >= 8; // the whole step's choice, so a short block scores as the step would
++    if (split(m, n)) |sp| {
++        // x and qr are whole replicated rows here (hn; the replicated q_a and its norm): a block reads rows lo..;
++        // m.pos_split holds pos[0] + lo (inputs() uploads it for a split step).
++        if (tok != m.shared_tok or cnt != m.shared_cnt or pos != m.pos) return error.IndexSplitBuffers;
++        const topk: usize = m.c.index_topk;
++        const at = m.rank * sp.per; // this rank's block in the gathered lists (= lo when it has rows)
++        if (sp.rows > 0) try dsaRows(m, ix, x + sp.lo * m.c.hidden * 2, qr + sp.lo * m.c.q_rank * 2, m.pos_split, inv_freq, nk, sp.rows, v2, tok + at * topk * 4, cnt + at * 4);
++        // NCCL, not allGather's RoCE path: per-rank blocks finish at different times (the causal triangle), and a
++        // prompt chunk's 2 MiB blocks are past RoCE's sizes anyway. In place: send = recv + rank * bytes.
++        const g = m.group.?;
++        try g.allGatherNccl(m.s, tok + at * topk * 4, tok, sp.per * topk * 4);
++        try g.allGatherNccl(m.s, cnt + at * 4, cnt, sp.per * 4);
++    } else try dsaRows(m, ix, x, qr, pos, inv_freq, nk, n, v2, tok, cnt);
      if (m.snap) |*sn| for (sn.layers[0..sn.n], 0..) |li, j| if (li == m.at_layer) try snapshot(m, sn, j, tok, cnt, n);
  }
 diff --git a/zig/src/families/hy4_flash/moe_tp.zig b/zig/src/families/hy4_flash/moe_tp.zig
@@ -6401,10 +7046,14 @@ index 0000000..acaa327
 +    try std.testing.expectEqual(@as(usize, 192), grid(59, 8, 6, 192));
 +}
 diff --git a/zig/src/families/hy4_flash/native.zig b/zig/src/families/hy4_flash/native.zig
-index c087165..846e90a 100644
+index c087165..16e6eba 100644
 --- a/zig/src/families/hy4_flash/native.zig
 +++ b/zig/src/families/hy4_flash/native.zig
-@@ -8,6 +8,9 @@ const dfly = @import("dfly.zig");
+@@ -5,9 +5,13 @@ const core = @import("core");
+ const lanes = @import("lanes");
+ const engine = @import("engine.zig");
+ const dfly = @import("dfly.zig");
++const index = @import("index.zig");
  const files = @import("files.zig");
  const serve = @import("serve.zig");
  const config = @import("config.zig");
@@ -6414,7 +7063,7 @@ index c087165..846e90a 100644
  
  pub const model_type = "hy_v4_flash";
  pub const formats: []const []const u8 = &.{ "modelopt-nvfp4", "modelopt-mixed" };
-@@ -65,11 +68,213 @@ pub fn placementWeightBytes(_: std.mem.Allocator, io: std.Io, dir: []const u8, t
+@@ -65,11 +69,274 @@ pub fn placementWeightBytes(_: std.mem.Allocator, io: std.Io, dir: []const u8, t
      return total / @max(tp, 1);
  }
  
@@ -6552,6 +7201,37 @@ index c087165..846e90a 100644
 +// (+ addb / hc_post) with the baseline proxy; 3 both. Bit 31 malformed on that rank.
 +const bad_roce_fast_bit: u32 = 1 << 31;
 +
++// TF_HY4_INDEX_SPLIT and TF_HY4_FAST_SELECT agree in a word of their own (the open() word has no free bits but
++// 20-23, kept for head_fp8): bit 0 the prompt indexer's rows split across the ranks (index.split), bit 1 the one-read
++// DSA select (cuda.zig dsaSelect); bit 30 / bit 31 a malformed TF_HY4_INDEX_SPLIT / TF_HY4_FAST_SELECT on that rank.
++const index_split_bit: u32 = 1 << 0;
++const fast_select_bit: u32 = 1 << 1;
++const bad_index_split_bit: u32 = 1 << 30;
++const bad_fast_select_bit: u32 = 1 << 31;
++// TF_HY4_SEQ_PARALLEL (bit 2; malformed bit 29) and TF_HY4_COMBINE_FIX (bit 3; malformed bit 28) share the word.
++const seq_parallel_bit: u32 = 1 << 2;
++const combine_fix_bit: u32 = 1 << 3;
++const bad_seq_parallel_bit: u32 = 1 << 29;
++const bad_combine_fix_bit: u32 = 1 << 28;
++const prefill_bad_bits: u32 = bad_index_split_bit | bad_fast_select_bit | bad_seq_parallel_bit | bad_combine_fix_bit;
++const prefill_known_mask: u32 = index_split_bit | fast_select_bit | seq_parallel_bit | combine_fix_bit | prefill_bad_bits;
++
++/// A 0/1 gate: unset, empty or 0 off, 1 on, anything else malformed.
++fn parseOnOff(comptime name: [:0]const u8) !bool {
++    const raw = lookupEnv(name) orelse return false;
++    if (raw.len == 0 or std.mem.eql(u8, raw, "0")) return false;
++    if (std.mem.eql(u8, raw, "1")) return true;
++    return error.BadOnOff;
++}
++
++/// The first malformed gate of a TF_HY4_INDEX_SPLIT / TF_HY4_FAST_SELECT word (fixed order, as failOnBadEnv).
++fn failOnBadPrefillWord(word: u32) !void {
++    if ((word & bad_index_split_bit) != 0 or (word & ~prefill_known_mask) != 0) return error.BadIndexSplitMode;
++    if ((word & bad_fast_select_bit) != 0) return error.BadFastSelectMode;
++    if ((word & bad_seq_parallel_bit) != 0) return error.BadSeqParallelMode;
++    if ((word & bad_combine_fix_bit) != 0) return error.BadCombineFixMode;
++}
++
 +fn parseFastRound() !u8 {
 +    const raw = lookupEnv("TF_HY4_FAST_ROUND") orelse return 0;
 +    if (raw.len == 0 or std.mem.eql(u8, raw, "0")) return 0;
@@ -6619,7 +7299,37 @@ index c087165..846e90a 100644
 +        roce_fast = rf;
 +        break :blk @as(u32, rf);
 +    } else |_| bad_roce_fast_bit;
++    var index_split = false;
++    var fast_select = false;
++    var prefill_word: u32 = 0;
++    if (parseOnOff("TF_HY4_INDEX_SPLIT")) |on| {
++        index_split = on;
++        if (on) prefill_word |= index_split_bit;
++    } else |_| {
++        prefill_word |= bad_index_split_bit;
++    }
++    if (parseOnOff("TF_HY4_FAST_SELECT")) |on| {
++        fast_select = on;
++        if (on) prefill_word |= fast_select_bit;
++    } else |_| {
++        prefill_word |= bad_fast_select_bit;
++    }
++    var seq_parallel = false;
++    if (parseOnOff("TF_HY4_SEQ_PARALLEL")) |on| {
++        seq_parallel = on;
++        if (on) prefill_word |= seq_parallel_bit;
++    } else |_| {
++        prefill_word |= bad_seq_parallel_bit;
++    }
++    var combine_fix = false;
++    if (parseOnOff("TF_HY4_COMBINE_FIX")) |on| {
++        combine_fix = on;
++        if (on) prefill_word |= combine_fix_bit;
++    } else |_| {
++        prefill_word |= bad_combine_fix_bit;
++    }
 +    if (world == 1) try failOnBadEnv(bad_env);
++    if (world == 1) try failOnBadPrefillWord(prefill_word);
 +    if (world == 1 and moe_tp_bad) return error.BadMoeTpMode;
 +    if (world == 1 and attn_parsed == null) return error.BadAttnProjMode;
 +    if (world == 1 and (fast_round_word & bad_fast_round_bit) != 0) return error.BadFastRoundMode;
@@ -6628,7 +7338,7 @@ index c087165..846e90a 100644
      // TF_HY4_FP8=0 keeps the projections BF16 as stored; by default they load as FP8 E4M3 (fp8.zig)
      @import("weights.zig").fp8_projections = if (core.profile.lookup("TF_HY4_FP8")) |v| !std.mem.eql(u8, v, "0") else true;
      const own = try gpa.create(Owned);
-@@ -88,26 +293,201 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+@@ -88,26 +355,248 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
      errdefer own.k.unload();
      own.group = if (world > 1) try cuda.tp_group.Group.open(ctx.d, rank, world) else null;
      errdefer if (own.group) |*g| g.close();
@@ -6750,6 +7460,40 @@ index c087165..846e90a 100644
 +            std.log.warn("hy4: rank {d} TF_HY4_ROCE_FAST={d} overridden by rank 0's {d}", .{ rank, roce_fast, r0_rf });
 +            roce_fast = r0_rf;
 +        }
++        // TF_HY4_INDEX_SPLIT / TF_HY4_FAST_SELECT: their own agreed word (rank 0's wins; malformed on any rank stops
++        // every rank). A split step runs NCCL all-gathers inside every full indexer layer: every rank must take it.
++        var ps_buf: [cuda.roce.max_world]u32 = undefined;
++        const all_ps = if (world <= ps_buf.len) ps_buf[0..world] else try gpa.alloc(u32, world);
++        defer if (world > ps_buf.len) gpa.free(all_ps);
++        try g.gather(u32, ctx.d, own.s, prefill_word, all_ps);
++        var bad_ps: u32 = 0;
++        for (all_ps, 0..) |ps_v, ps_r| {
++            const bad = (ps_v & prefill_bad_bits) | (ps_v & ~prefill_known_mask);
++            if (bad == 0) continue;
++            if (rank == 0) std.log.err("hy4: rank {d} has a malformed TF_HY4_INDEX_SPLIT / FAST_SELECT / SEQ_PARALLEL / COMBINE_FIX gate (word 0x{x}); every rank stops", .{ ps_r, ps_v });
++            bad_ps |= bad;
++        }
++        try failOnBadPrefillWord(bad_ps);
++        const r0_is = (all_ps[0] & index_split_bit) != 0;
++        if (r0_is != index_split) {
++            std.log.warn("hy4: rank {d} TF_HY4_INDEX_SPLIT={d} overridden by rank 0's {d}", .{ rank, @intFromBool(index_split), @intFromBool(r0_is) });
++            index_split = r0_is;
++        }
++        const r0_fs = (all_ps[0] & fast_select_bit) != 0;
++        if (r0_fs != fast_select) {
++            std.log.warn("hy4: rank {d} TF_HY4_FAST_SELECT={d} overridden by rank 0's {d}", .{ rank, @intFromBool(fast_select), @intFromBool(r0_fs) });
++            fast_select = r0_fs;
++        }
++        const r0_sq = (all_ps[0] & seq_parallel_bit) != 0;
++        if (r0_sq != seq_parallel) {
++            std.log.warn("hy4: rank {d} TF_HY4_SEQ_PARALLEL={d} overridden by rank 0's {d}", .{ rank, @intFromBool(seq_parallel), @intFromBool(r0_sq) });
++            seq_parallel = r0_sq;
++        }
++        const r0_cf = (all_ps[0] & combine_fix_bit) != 0;
++        if (r0_cf != combine_fix) {
++            std.log.warn("hy4: rank {d} TF_HY4_COMBINE_FIX={d} overridden by rank 0's {d}", .{ rank, @intFromBool(combine_fix), @intFromBool(r0_cf) });
++            combine_fix = r0_cf;
++        }
 +        const fast_roce_proxy = (roce_fast & 1) != 0;
 +        const fast_roce_fn: ?cuda.Function = if ((roce_fast & 2) != 0) own.k.k.roce_gather_fast_fn else null;
 +        // two ranks: sums up to 4 MiB by RoCE writes; world > 2 (TF_HY4_ROCE8=1): sums up to 512 KiB by RoCE writes, larger by NCCL
@@ -6769,6 +7513,7 @@ index c087165..846e90a 100644
 +        }
 +    }
      const group: ?*const cuda.tp_group.Group = if (own.group) |*g| g else null;
++    own.k.k.fast_select = fast_select; // agreed (or this lone rank's): every rank selects with the same kernel
 +    if (attn_proj == .shard and rank == 0 and (group == null or group.?.fast == null))
 +        std.log.warn("hy4: TF_HY4_ATTN_PROJ=shard needs RoCE all-gathers (TF_HY4_ROCE8=1, world > 1); running it as =1", .{});
 +    const wt_mod = @import("weights.zig");
@@ -6786,6 +7531,12 @@ index c087165..846e90a 100644
 +    own.m.nccl_rank_sum_ref = (world > 2 and roce8 == .nccl_ref);
 +    own.m.fast_round = fast_round != 0;
 +    own.m.roce_fast = roce_fast;
++    own.m.index_split = index_split and world > 1;
++    own.m.combine_fix = combine_fix;
++    const seq_on = own.m.enableSeqParallel(seq_parallel); // the same on every rank: the agreed gate and the config
++    if (rank == 0 and seq_parallel and !seq_on) std.log.warn("hy4: TF_HY4_SEQ_PARALLEL=1 ignored (one rank, Engram layers or post-sum norms)", .{});
++    if (rank == 0 and seq_on) std.log.info("hy4: TF_HY4_SEQ_PARALLEL=1: prompt steps of {d}+ rows keep the hc streams in row blocks (reduce-scatter + all-gather)", .{own.m.seq_min_rows});
++    if (rank == 0 and combine_fix) std.log.info("hy4: TF_HY4_COMBINE_FIX=1: prompt MoE skips the one-expert combine and folds the shared add into the routed combine", .{});
 +    own.m.verify_width = active_drafts + 1;
 +    own.m.adaptive_verify = draft_cfg.adaptive;
 +    own.m.prefill_v2 = prefill_v2;
@@ -6828,13 +7579,19 @@ index c087165..846e90a 100644
 +    if (rank == 0 and glue_mask.any()) {
 +        std.log.info("hy4: TF_HY4_GLUE=0x{x} (mla={}, hc={}, memsets={}, overlap={}, mla_glue={})", .{ glue_mask.pack(), glue_mask.mla, glue_mask.hc, glue_mask.memsets, glue_mask.overlap, glue_mask.mla_glue });
 +    }
++    if (rank == 0 and own.m.index_split) {
++        std.log.info("hy4: TF_HY4_INDEX_SPLIT=1: prompt steps of {d}+ rows split the DSA indexer's rows across {d} ranks (NCCL all-gather)", .{ index.split_min_rows, world });
++    }
++    if (rank == 0 and fast_select) {
++        std.log.info("hy4: TF_HY4_FAST_SELECT=1: DSA top-{d} select in one read of the scores (tf_hy4_dsa_select_fast)", .{own.setup.cfg.text.index_topk});
++    }
 +    if (rank == 0 and roce_fast != 0) {
 +        std.log.info("hy4: TF_HY4_ROCE_FAST={d}:{s}{s}", .{ roce_fast, if ((roce_fast & 1) != 0) " per-rail RoCE proxy threads (cyclic peers, selective signaling, inline <=64 B)" else "", if ((roce_fast & 2) != 0) " fused RoCE gather/rank-order sums (+addb/hc_post)" else "" });
 +    }
      return .{
          .backend = own.hy.backend(),
          .facts = own.hy.facts(),
-@@ -135,6 +515,19 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+@@ -135,6 +624,24 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
          error.CapturedKernels => "Hy4-flash runs on the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",
          error.BadRank => "--rank: this rank's number below --tp",
          error.NoCommId => "--tp above 1 needs NCCL_COMM_ID (rank 0's address:port) on every rank",
@@ -6850,11 +7607,16 @@ index c087165..846e90a 100644
 +        error.BadFastRoundMode => "TF_HY4_FAST_ROUND must be 0, 1, or 2",
 +        error.BadGlueMode => "TF_HY4_GLUE must be 0, 1 (= auto = exact: the bit-exact parts), all, 0x00..0x1f, or a comma list of mla,hc,memsets,overlap,mla_glue",
 +        error.BadRoceFastMode => "TF_HY4_ROCE_FAST must be 0, 1, 2, or 3",
++        error.BadIndexSplitMode => "TF_HY4_INDEX_SPLIT must be 0 or 1",
++        error.BadFastSelectMode => "TF_HY4_FAST_SELECT must be 0 or 1",
++        error.BadSeqParallelMode => "TF_HY4_SEQ_PARALLEL must be 0 or 1",
++        error.BadCombineFixMode => "TF_HY4_COMBINE_FIX must be 0 or 1",
++        error.IndexSplitBuffers => "internal: a split DSA indexer step was handed lists other than the step's own",
 +        error.NoStepRows => "internal: the drafter's anchor row was asked for before any target step ran",
          else => null,
      };
  }
-@@ -142,6 +535,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+@@ -142,6 +649,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
  fn release(p: *anyopaque) void {
      const own: *Owned = @ptrCast(@alignCast(p));
      own.hy.deinit();
@@ -7665,7 +8427,7 @@ index 0000000..d1b5b54
 +    }
 +}
 diff --git a/zig/src/families/hy4_flash/weights.zig b/zig/src/families/hy4_flash/weights.zig
-index f6743f5..440027e 100644
+index f6743f5..c675715 100644
 --- a/zig/src/families/hy4_flash/weights.zig
 +++ b/zig/src/families/hy4_flash/weights.zig
 @@ -5,6 +5,8 @@ const core = @import("core");
@@ -7677,8 +8439,13 @@ index f6743f5..440027e 100644
  
  const X = cuda.experts.Nvfp4Experts;
  const Tensor = core.checkpoint.Tensor;
-@@ -21,8 +23,9 @@ pub const DsaIndexer = struct { q: Lin, hw: Lin, wk: Lin, k_norm_w: u64, k_norm_
- pub const Attn = struct { q_a: Lin, q_a_norm: u64, q_b: Lin, kv_a: Lin, kv_a_norm: u64, wk: u64, wv: u64, lins: HeadLins, sink: u64, gate: Lin, o: Lin, post_norm: u64, inv_freq: u64, heads: usize, sliding: bool, idx: ?Indexer = null, dsa_idx: ?DsaIndexer = null };
+@@ -18,11 +20,13 @@ pub const Lin = cuda.qmmf.Weight;
+ pub const max_heads = 64;
+ pub const HeadLins = struct { wk: [max_heads]Lin = undefined, wv: [max_heads]Lin = undefined };
+ pub const DsaIndexer = struct { q: Lin, hw: Lin, wk: Lin, k_norm_w: u64, k_norm_b: u64, k_cache: u64 };
+-pub const Attn = struct { q_a: Lin, q_a_norm: u64, q_b: Lin, kv_a: Lin, kv_a_norm: u64, wk: u64, wv: u64, lins: HeadLins, sink: u64, gate: Lin, o: Lin, post_norm: u64, inv_freq: u64, heads: usize, sliding: bool, idx: ?Indexer = null, dsa_idx: ?DsaIndexer = null };
++pub const Attn = struct { q_a: Lin, q_a_norm: u64, q_b: Lin, kv_a: Lin, kv_a_norm: u64, wk: u64, wv: u64, lins: HeadLins, sink: u64, gate: Lin, o: Lin, post_norm: u64, inv_freq: u64, heads: usize, sliding: bool, idx: ?Indexer = null, dsa_idx: ?DsaIndexer = null, draft: bool = false };
++// `draft`: a DFly layer over a target layer's cache; it never runs the target's DSA selection (engine.attendEpilogue).
  /// A sparse layer's compressed indexer (replicated on every rank) and its caches: token keys, pooled group keys.
  pub const Indexer = struct { q: Lin, hw: Lin, tk: Lin, tk_norm: u64, wv: u64, wg: u64, ape: u64, k_norm: u64, tk_cache: u64, gk_cache: u64 };
 -pub const Moe = struct { router: Lin, bias: u64, down: ?Lin, up: ?Lin, routed: cuda.experts.Layer, shared: cuda.experts.Layer, norm: u64 };
@@ -7689,7 +8456,7 @@ index f6743f5..440027e 100644
  /// proj: the four key projections and the value projection as one weight, rows [k0 k1 k2 k3 v]; bias likewise.
  pub const Engram = struct { ids: []align(1) const i32, hash: u64, offsets: u64, moduli: [engram.heads]u32, mult: [engram.max_ngram]u64, table: hy4.EngramTable, row_norm: u64, proj: Lin, bias: u64, mix: hy4.EngramMix };
  pub const Layer = struct { attn: Attn, hc_attn: hy4.Hc, hc_ffn: hy4.Hc, in_norm: u64, post_norm: u64, mlp: Mlp, engram: ?Engram };
-@@ -30,6 +33,10 @@ pub const Layer = struct { attn: Attn, hc_attn: hy4.Hc, hc_ffn: hy4.Hc, in_norm:
+@@ -30,6 +34,10 @@ pub const Layer = struct { attn: Attn, hc_attn: hy4.Hc, hc_ffn: hy4.Hc, in_norm:
  /// Device buffers that live as long as the model, and the checkpoint they came from.
  /// Attention and latent projections as FP8 E4M3 at load, one scale a tensor (set before the model opens).
  pub var fp8_projections = false;
@@ -7700,7 +8467,7 @@ index f6743f5..440027e 100644
  
  pub const Loader = struct {
      gpa: std.mem.Allocator,
-@@ -128,7 +135,8 @@ pub const Loader = struct {
+@@ -128,7 +136,8 @@ pub const Loader = struct {
      }
  
      /// NVFP4 SwiGLU experts e0..e0+count (or one) packed as X lays them out, cut to intermediate rows lo..lo+ni.
@@ -7710,7 +8477,7 @@ index f6743f5..440027e 100644
          const dc = try l.gpa.alloc(u8, d * ni / 2);
          defer l.gpa.free(dc);
          const dsc = try l.gpa.alloc(u8, d * ni / 16);
-@@ -149,20 +157,34 @@ pub const Loader = struct {
+@@ -149,20 +158,34 @@ pub const Loader = struct {
              inline for (.{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, m| {
                  const name = if (single) pre ++ proj ++ "." else pre ++ "{d}." ++ proj ++ ".";
                  const xa = if (single) args else args ++ .{e0 + e};
@@ -7756,7 +8523,7 @@ index f6743f5..440027e 100644
              }
              X.packGateUp(ups[e * up_len ..][0..up_len], q[0], q[1], ni, d);
              X.packOne(downs[e * down_len ..][0..down_len], q[2][0], q[2][1], d, ni);
-@@ -170,8 +192,30 @@ pub const Loader = struct {
+@@ -170,8 +193,30 @@ pub const Loader = struct {
              us[e * 2 + 1] = g[1];
              ds[e] = g[2];
          }
@@ -7787,7 +8554,7 @@ index f6743f5..440027e 100644
  };
  
  pub fn bf16of(v: f32) u16 {
-@@ -230,15 +274,29 @@ pub fn loadLayer(l: Loader, c: config.Text, i: usize, heads: [engram.heads]u32,
+@@ -230,15 +275,29 @@ pub fn loadLayer(l: Loader, c: config.Text, i: usize, heads: [engram.heads]u32,
      const di = c.dense_inter / l.world;
      const si = c.expert_inter * c.shared / l.world;
      const eo = c.experts / l.world;

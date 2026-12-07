@@ -4,6 +4,7 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 This repository contains patches/0002-hy4-tp8-8x-spark.patch, a derivative work of TensorFold.
 The patch MODIFIES these TensorFold files:
   zig/kernels/cuda/hy4_flash.cu
+  zig/src/cuda/nccl.zig
   zig/src/cuda/roce.zig
   zig/src/cuda/roce_verbs.zig
   zig/src/cuda/tp_group.zig

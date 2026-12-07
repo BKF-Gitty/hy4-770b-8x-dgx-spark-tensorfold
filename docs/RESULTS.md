@@ -19,7 +19,9 @@ Builds are cumulative and named as in the trial logs:
 - **stack2** = cand + MOE_TP + ATTN_PROJ;
 - **stack3** = stack2 + FAST_ROUND;
 - **stack4** = stack3 + GLUE;
-- **stack5** = stack4 + ROCE_FAST. Patch 0002 is stack5.
+- **stack5** = stack4 + ROCE_FAST;
+- **stk6** = stack5 + prefill scratch fix (section 12); **stk7** = stk6 + the 2,048-crossing drafter fix;
+  **stk8** = stk7 + INDEX_SPLIT + FAST_SELECT; **stk9** = stk8 + SEQ_PARALLEL + COMBINE_FIX. Patch 0002 is stk9.
 
 ## 1. Starting point (upstream + 0001, 2026-12-06)
 
@@ -189,6 +191,7 @@ measured run did.
 |---|---|---|---|---|---|---|---|---|---|
 | stack4 `GLUE=all` | 135 | 0 | 1,805 s | 25 GiB | 55.1 (n=33) | 33.8 | 70.3 | 45.0 | 73 s first, then 55 s |
 | stack5 `ROCE_FAST=3` | 147 | 0 | 1,811 s | 32 GiB | 57.8 (n=36) | 35.1 (n=36) | 73.0 (n=36) | 47.1 (n=36) | 72.1 s first, then 54.6 / 54.4 s |
+| stk9, 128K context, 16K thinking budget | 147 | 0 | 1,809 s | 43 GiB | 57.9 (n=36) | 35.4 (n=36) | 72.9 (n=36) | 47.5 (n=36) | 63.6 s first, then 41.7 / 41.4 s |
 
 The guard raised no alerts in either soak. During the stack4 soak, a stack5 build ran on the hub at the same time.
 At idle while serving stack5, every node had 33-34 GiB available.
@@ -201,6 +204,19 @@ At idle while serving stack5, every node had 33-34 GiB available.
 | `test_glue` | PASS: 477 checks |
 | `test_roce_fast` | 1,540 checks passed, 0 failed |
 | `test_head_fp8` | edge cases PASS; argmax agreement vs BF16 126/128 (98.4%) |
+| `test_dsa_select` | ALL CHECKS PASSED: every byte vs the old select, sampled rows vs host; nk 8K-131K, k 1-2048, ties, NaN/signed zeros |
+| `test_index_split` | ALL CASES PASSED: 28 cases (n 9-2048, short and empty blocks, V1/V2 scores, old/fast select) |
+| `sp_harness` | PASS: SP rows n = 1,024 / 1,642 / 2,048, 0 mismatches; folded combine 0 mismatches |
+
+`test_dsa_select` timings (2,048 rows, k 2,048, median of 9), old select vs radix select:
+
+| keys | old ms | fast ms | speedup |
+|---|---|---|---|
+| 8,192 | 0.39 | 0.57-0.78 | 0.50-0.68x |
+| 32,768 | 2.08 | 1.58-1.67 | 1.25-1.31x |
+| 65,536 | 11.4 | 2.52-2.64 | 4.3-4.5x |
+| 100,352 | 17.2 | 3.52-3.64 | 4.7-4.9x |
+| 131,072 | 22.7 | 4.71-4.75 | 4.8x |
 
 ## 12. Long context (128K, prefill scratch fix)
 
@@ -224,4 +240,23 @@ Test (`--context 131072`, recommended switches): a ~118K-token prompt of random 
 | MemAvailable after the run, every node | 41-42 GiB |
 | short-prompt bench afterwards | quality 6/6; code 55.0, prose 34.5, json 56.4, think 54.9 tok/s (one run each) |
 
-Not yet soaked at 128K.
+The 30-minute soak at 128K is in section 10 (stk9).
+
+## 13. Prefill A/B at 128K (stk7 -> stk9)
+
+`scripts/prefill-ab.sh`: restart with the binary and switches, one warm-up request, then cold prompts of ~8K and
+~60K, a 118K needle test with decode at depth, the 2,048 regression, quality and speed. All rows: needles 3/3,
+2,048 regression ALL PASS, quality 6/6, 42-44 GiB available on every node afterwards.
+
+| build + switches | 8K | 60K | 118K (ttft) | prose / code at 118K depth | code | prose | json | think |
+|---|---|---|---|---|---|---|---|---|
+| stk7 | (cold run, discarded) | 1,102 | 957 (123.4 s) | 24.8 / 44.2 | 53.0 | 34.6 | 56.4 | 55.3 |
+| stk8 `INDEX_SPLIT` | (cold run) | 1,223 | 1,186 (99.6 s) | 25.0 / 41.0 | 55.2 | 34.6 | 56.6 | 54.8 |
+| stk8 `INDEX_SPLIT` + `FAST_SELECT` | 1,266 | 1,229 | 1,199 (98.6 s) | 27.0 / 45.2 | 53.9 | 34.7 | 55.5 | 44.0 |
+| stk9 + `SEQ_PARALLEL` | 1,480 | 1,421 | 1,388 (85.1 s) | 26.4 / 44.8 | 54.0 | 32.9 | 55.3 | 44.0 |
+| **stk9 + `COMBINE_FIX` (final)** | **1,519** | **1,455** | **1,411 (83.7 s)** | 24.7 / 45.9 | 56.2 | 34.4 | 54.3 | 45.9 |
+
+Before the warm-up step was added, the 8K prompt was the first request after startup and measured 398-494 tok/s
+(graph capture and page cache), so those 8K cells are left out. "think" dropped from ~55 to ~45 tok/s on the
+later rows because the model thought ~3x longer on the same prompt (1,235-1,345 tokens instead of ~440), and long
+thinking has lower draft acceptance; the decode path is the same.

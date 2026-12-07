@@ -18,8 +18,10 @@ direction. See [How it was built](#how-it-was-built).
 
 ## Results (8x GB10, TP8, single stream)
 
-Final build (patch 0002 with the recommended switches). Temperature 0, the prompts in `scripts/bench.py`. Decode
-tok/s comes from rank 0's own log and excludes prefill.
+Final build (patch 0002 with the recommended switches, 128K context, 16K thinking budget). Temperature 0, the
+prompts in `scripts/bench.py`. Decode tok/s comes from rank 0's own log and excludes prefill. The prefill work in
+the last three rows of the progression table left the decode path unchanged; the soak below is the steadier
+decode measure.
 
 | workload | decode tok/s | tokens / round | ms / round |
 |---|---|---|---|
@@ -28,15 +30,18 @@ tok/s comes from rank 0's own log and excludes prefill.
 | JSON (thinking off) | **56.1** | 4.19 | 74.7 |
 | thinking high | **46.1** | 3.23 | 70.0 |
 
-- **Cold prefill:** 1,254 tok/s at 8K tokens. At 60K tokens, about 1,100 tok/s once warm (54.4-54.6 s); the first
-  60K request after startup took ~72 s.
+- **Cold prefill** (new prompt, server warmed up): **1,519 tok/s at 8K, 1,455 at 60K (41 s), 1,411 at 118K (84 s)**.
+  Before the prefill work below it was ~1,254 / 1,102 / 957. The first request after a restart also pays for graph
+  capture and is slower (a 60K prompt took ~64 s).
 - **Quality:** 6/6 on the bench's factual checks, on every build.
-- **Long context (128K):** a 118K-token prompt took 140 s cold (845 tok/s) and recalled 3/3 facts planted at 10%, 50%
-  and 90% depth. Follow-up turns reuse the cached prefix (0.2 s to first token). With 118K already in context,
-  decode runs at prose 25.3 / code 41.5 tok/s. Short-prompt speeds and quality are unchanged at 128K.
-- **30-minute mixed soak:** 147 requests (code, prose, tool calls, thinking, plus a 60K prompt every 10 minutes),
-  **0 errors**. Lowest MemAvailable on any node was 32 GiB, and the guard raised no alerts. Live averages: code 57.8,
-  prose 35.1, tool 73.0, think 47.1 tok/s.
+- **Long context (128K):** a 118K-token prompt recalled 3/3 facts planted at 10%, 50% and 90% depth. Follow-up turns
+  reuse the cached prefix (0.2 s to first token). With 118K already in context, decode runs at prose ~25-27 / code
+  ~44-46 tok/s.
+- **30-minute mixed soak at 128K context:** 147 requests (code, prose, tool calls, thinking, plus a 60K prompt every
+  10 minutes), **0 errors**. Lowest MemAvailable on any node was 43 GiB, and the guard raised no alerts. Live
+  averages: code 57.9, prose 35.4, tool 72.9, think 47.5 tok/s; warm 60K prompts took 41.4-41.7 s.
+- **Requests that cross 2,048 tokens no longer crash the engine** (a drafter bug; see "Always on" in
+  [docs/CHANGES.md](docs/CHANGES.md)). `scripts/cross2048.py` is the regression test.
 
 ### Progression
 
@@ -54,9 +59,15 @@ does is in [docs/CHANGES.md](docs/CHANGES.md).
 | + drafter sharding, FP8 drafter MLPs | 51.1 | 29.2 | 50.7 | 44.8 | 81.0 / 60.1 | |
 | + decode glue kernels | 55.6 | 32.7 | 54.0 | 44.9 | 78.8 / 57.1 | 1,254 / 1,043 |
 | **+ faster RoCE all-gathers (final)** | **57.4** | **34.2** | **56.1** | **46.1** | **76.2 / 54.7** | (unchanged) |
-| + prefill scratch fix, 128K context (one bench run, same decode path) | 55.0 | 34.5 | 56.4 | 54.9 | | 118K: 845 |
+| + prefill scratch fix, 128K context (one bench run, same decode path) | 55.0 | 34.5 | 56.4 | 54.9 | | 118K: 845 (first request) |
+| + drafter fix at the 2,048-token crossing, 16K thinking budget | 53.0 | 34.6 | 56.4 | 55.3 | | ~1,254 / 1,102; 118K: 957 |
+| + indexer rows split across ranks, radix top-k select | 53.9 | 34.7 | 55.5 | 44.0 | | 1,266 / 1,229; 118K: 1,199 |
+| **+ sequence-parallel prefill sums, folded MoE combine (final)** | 56.2 | 34.4 | 54.3 | 45.9 | | **1,519 / 1,455; 118K: 1,411** |
 
-A one-token step (drafting off) went from 67.4 ms to 49.5 ms.
+A one-token step (drafting off) went from 67.4 ms to 49.5 ms. The last four rows are one bench run each at 128K
+context, measured on a warmed-up server; their decode differences are run-to-run noise (the decode path did not
+change), and "think" varies with how long the model chooses to think. From the drafter-fix row on, prefill is
+measured after a warm-up request; the 845 above it was the first request after startup.
 
 ## Hardware and software
 
@@ -176,8 +187,9 @@ scripts/stop.sh             # STOP EVERYTHING
 - Use a different binary or switch set: `HY4_BIN=tensorfold-native-x HY4_ENV="TF_HY4_... HY4_MODEL=/path" scripts/start.sh`.
   `HY4_ENV=""` gives plain upstream + 0001 behaviour (plus the always-on changes); point `HY4_MODEL` at
   `$HY4_EP_MODEL` for that.
-- Benchmarks: `python3 scripts/bench.py all`, `python3 scripts/longctx.py 118000`, `python3 scripts/soak.py 1800`, and
-  `scripts/trial.sh <label> <binary> "<switches>"` for a full restart + quality + speed A/B.
+- Benchmarks: `python3 scripts/bench.py all`, `python3 scripts/longctx.py 118000`, `python3 scripts/soak.py 1800`,
+  `python3 scripts/cross2048.py` (the 2,048-crossing regression), `python3 scripts/thinkbudget.py`, and
+  `scripts/trial.sh <label> <binary> "<switches>"` / `scripts/prefill-ab.sh ...` for a full restart + A/B.
 
 ### Memory and safety
 
@@ -191,7 +203,7 @@ independent guards, and both are always on:
 | `guard.sh` | hub | any node < `GUARD_FLOOR_GIB` (8) GiB; a rank died while others live (3 checks); a node missed 3 checks | runs `stop.sh` on all nodes |
 
 At 128K context (`HY4_CONTEXT=131072`), each node holds ~67.6 GiB on the GPU: ~62 GiB of weights plus the attention
-cache, which costs about 95 KB per token on every node. After a 118K-token prompt every node still had 41-42 GiB
+cache, which costs about 95 KB per token on every node. After a 118K-token prompt every node still had 41-44 GiB
 available. Before the prefill scratch fix (see [docs/CHANGES.md](docs/CHANGES.md)), scratch memory grew with the
 square of the prompt length: ~7 GiB at 60K, and a 118K prompt drove nodes to 7 GiB free and tripped the guard.
 At 64K the soak's minimum was 32 GiB. TensorFold keeps `RESERVE_GIB` (12) unallocated. Do not build, convert or run harnesses on a node that is
@@ -205,7 +217,8 @@ makes every rank exit with a message.
 **Recommended serving set** (the default `HY4_SERVE_ENV`; these produced the results above):
 ```
 TF_HY4_ROCE8=1 TF_HY4_DRAFTS=auto TF_HY4_PREFILL_V2=1 TF_HY4_SHARED_SPLIT=auto TF_HY4_MOE_TP=1
-TF_HY4_ATTN_PROJ=1 TF_HY4_FAST_ROUND=2 TF_HY4_GLUE=all TF_HY4_ROCE_FAST=3   HY4_MODEL=<resharded dir>
+TF_HY4_ATTN_PROJ=1 TF_HY4_FAST_ROUND=2 TF_HY4_GLUE=all TF_HY4_ROCE_FAST=3 TF_HY4_INDEX_SPLIT=1
+TF_HY4_FAST_SELECT=1 TF_HY4_SEQ_PARALLEL=1 TF_HY4_COMBINE_FIX=1 HY4_THINK_BUDGET=16384   HY4_MODEL=<resharded dir>
 ```
 
 | switch | values (default first) | what it does | recommended | exact? |
@@ -222,6 +235,10 @@ TF_HY4_ATTN_PROJ=1 TF_HY4_FAST_ROUND=2 TF_HY4_GLUE=all TF_HY4_ROCE_FAST=3   HY4_
 | `TF_HY4_FAST_ROUND` | `0`, `1`, `2` | drafter: sharded correction/fusion matrices, padded head gathers, folded round calls; `2` adds FP8 drafter MLPs | `2` | lossless |
 | `TF_HY4_GLUE` | `0`, `1`/`auto`, `all`, `0x00`-`0x1f`, list | decode glue: `hc` 0x02, `memsets` 0x04, `overlap` 0x08, `mla_glue` 0x10 (auto = these four, bit-exact); `mla` 0x01 split-KV attention (in `all`) | `all` | auto bit-exact; `all` width-invariant |
 | `TF_HY4_ROCE_FAST` | `0`, `1`, `2`, `3` | bit 0: per-rail pinned proxy threads, cyclic peers, selective signaling; bit 1: fused gather + rank-order sum (+ epilogue) kernel | `3` | **bit-exact** |
+| `TF_HY4_INDEX_SPLIT` | `0`, `1` | prompt steps of 64+ rows: each rank scores and picks top-k for 1/8 of the DSA indexer's rows, then an in-place NCCL all-gather shares the lists (it was replicated on all 8) | `1` | **bit-exact** |
+| `TF_HY4_FAST_SELECT` | `0`, `1` | radix top-2048 select for the indexer, one read of the scores: 4.7-4.9x faster at 64K+ keys, slower below ~16K (tenths of a ms) | `1` | **bit-exact** (same lists, same order) |
+| `TF_HY4_SEQ_PARALLEL` | `0`, `1` | prompt steps of 1,024+ rows: each layer's sum becomes a reduce-scatter, each rank runs hc_post / hc_pre / norm on its 1/8 of the rows, then one all-gather | `1` | **numerics change**: NCCL reduce-scatter sums in a different order than all-reduce; the row blocking itself is bit-exact in the harness |
+| `TF_HY4_COMBINE_FIX` | `0`, `1` | prompt MoE: skips the one-expert copy combine of the shared expert and folds its add into the routed combine | `1` | **bit-exact** |
 | `TF_HY4_ROCE_CPUS` | auto, `c0[,c1]` | CPUs for the two rail proxy threads (default: picked from the allowed CPU set) | auto | - |
 | `TF_ROCE_HCA` | from `NCCL_IB_HCA` | RoCE device names for the engine's all-gathers (else an include-form `NCCL_IB_HCA`, else the two Spark rails) | unset | - |
 | `TF_ROCE` | on, `0` | `0` disables the engine's RoCE all-gathers (everything over NCCL) | on | - |
@@ -230,7 +247,25 @@ TF_HY4_ATTN_PROJ=1 TF_HY4_FAST_ROUND=2 TF_HY4_GLUE=all TF_HY4_ROCE_FAST=3   HY4_
 Script-level variables, passed through `HY4_ENV`:
 - `HY4_MODEL=<dir>`: checkpoint root holding `rank0..7`;
 - `HY4_NO_DRAFTS=1`: plain one-token decode;
-- `HY4_NSYS=1`: run rank 0 under `nsys launch`.
+- `HY4_NSYS=1`: run rank 0 under `nsys launch`;
+- `HY4_THINK_BUDGET=<tokens>`: default cap on thinking tokens (`--thinking-budget`; see below);
+- `HY4_LOOP_GUARD=1`: close the think block early when the reasoning starts repeating (`--loop-guard`; off by default).
+
+## Thinking budget
+
+With thinking on (`"chat_template_kwargs": {"reasoning_effort": "high"}`; Hy4's template accepts only `no_think`
+and `high`), the server caps the think block at `HY4_THINK_BUDGET` tokens (16,384 in the recommended set). At the
+cap it emits Hy4's think-close token and the model writes its answer. A request can set its own cap with a
+top-level `"thinking_budget": N`, or `-1` for no cap. This uses TensorFold's generic budget and loop-guard support;
+no engine code was added for it.
+
+Why 16K: published studies of budget forcing on reasoning and knowledge-work tasks show quality curves flattening
+somewhere between ~4K and ~16K thinking tokens, and hard truncation below the knee hurts more than not thinking at
+all. 16K stays above the knee and still bounds a runaway request to about 6 minutes of decode. Two caveats:
+- at Tencent's recommended temperature 0.9, a forced close can lead the model to keep reasoning inside the answer
+  (reported by jakejharris for Hy4 on TensorFold); keep `max_tokens` well above the budget;
+- the loop guard is off by default: it can cut genuine long reasoning short. `scripts/thinkbudget.py` checks both
+  a tiny per-request budget and the server default.
 
 ## Known limitations
 
@@ -250,10 +285,14 @@ Script-level variables, passed through `HY4_ENV`:
   that way. This comes from reading the engine source, not from a run on the final build.
 - **Text only:** image parts are refused (the Hy4 vision tower has no native kernels in TensorFold).
 - **Long context costs decode speed and time.** At 118K tokens of context, decode is about a quarter slower (prose
-  25.3, code 41.5 tok/s), and a cold 118K prompt takes ~140 s. 128K was checked with the long-context test and the
-  bench, but not with a 30-minute soak. Above 128K was not tried.
+  ~25-27, code ~44-46 tok/s), and a cold 118K prompt takes ~84 s. The 30-minute soak ran at 128K context with 60K
+  prompts; 118K prompts were checked by the long-context test. Above 128K was not tried.
+- **`TF_HY4_SEQ_PARALLEL` is not bit-identical to the replicated path**: NCCL's reduce-scatter adds the 8 partials in a
+  different order than its all-reduce, so prompt-step activations differ at the BF16-rounding level. Quality, needle
+  recall and the bench were unchanged; leave it off if you need byte-identical prefill against older builds.
 - **Single stream** (`--parallel 1`). The one-token path (`--no-drafts`) is not CUDA-graphed.
-- **Prefill** reaches ~1,250 tok/s at 8K, but 60K stays near 1,100 tok/s: the later chunks are dominated by attention.
+- **Prefill** is ~1,400-1,500 tok/s from 8K to 118K. What remains is mostly the routed experts and attention of
+  each 2,048-row chunk; the indexer, which grew with depth, is now split 8 ways.
 - Tested only on the hardware above. The scripts assume one switch-connected 8-node cluster and a hub that reaches
   every node.
 
@@ -278,6 +317,12 @@ output hashes) -> 30-minute soak before promotion.** The reviews caught real bug
 
 Details are in [docs/CHANGES.md](docs/CHANGES.md).
 
+The 128K and prefill round used the same pipeline with work assigned by strength: Gemini's Hydrogen model ran
+the research sweeps (budget-forcing studies, how vLLM and TensorFold shard the indexer and hyper-connections), its
+Neon model wrote the radix select and indexer-split kernels, and its Carbon model was kept for the hardest design
+questions. Claude profiled prefill with nsys, root-caused the 2,048-token crash and the scratch-arena growth, wrote
+the sequence-parallel and combine changes, wrote the split and SP harnesses, and ran the A/B trials and the soak.
+
 ## Credits
 
 - **[tencent/Hy4](https://huggingface.co/tencent/Hy4)**, Tencent: the model and its DFly2 drafter. Weights are under
@@ -301,7 +346,18 @@ Details are in [docs/CHANGES.md](docs/CHANGES.md).
   - a strict rank-0-first FP32 sum, so replicated computations agree on every rank, and fusing the RoCE gather with
     that sum and the hyper-connection update (used in `TF_HY4_ROCE8` and `TF_HY4_ROCE_FAST=3`);
   - pricing draft depth from a fixed, calibrated row-cost model instead of live timers (`TF_HY4_ROW_COST_MS`);
-  - their write-up of verify-width BF16 drift, which explains the batch-invariance note above.
+  - their write-up of verify-width BF16 drift, which explains the batch-invariance note above;
+  - their findings on Hy4 thinking budgets (forced closes at temperature 0.9), which shaped the budget defaults.
+- **[vllm-project/vllm](https://github.com/vllm-project/vllm)**, Apache-2.0. **Ideas from**, no code:
+  - ShardQ ([vllm-project/vllm#67490](https://github.com/vllm-project/vllm/pull/67490)): give each tensor-parallel
+    rank a slice of the prompt's query rows, so the sparse-attention indexer scores only those (`TF_HY4_INDEX_SPLIT`;
+    ShardQ uses zigzag slices and all-to-alls, here it is contiguous blocks and one all-gather of the top-k lists);
+  - token-sharded hyper-connections ([vllm-project/vllm#67659](https://github.com/vllm-project/vllm/pull/67659)):
+    reduce-scatter, per-rank hyper-connection math, all-gather (`TF_HY4_SEQ_PARALLEL`).
+- **TensorFold's GLM indexer row split** (`glm/cuda_sparse.zig`,
+  [ashhart/TensorFold@780b491](https://github.com/ashhart/TensorFold/commit/780b491219d9db6453056c76418f3afd8eec0efb)),
+  already in the base tree but used only by the GLM family: the block layout (`per = ceil(rows / world)`) that
+  `TF_HY4_INDEX_SPLIT` follows for Hy4.
 - **[ciprianveg/gb10-tensorfold](https://github.com/ciprianveg/gb10-tensorfold)**: their GLM-5.3 TP8 results on the
   same hardware class were our yardstick for round time and prefill. Numbers only.
 - [mlc-ai/xgrammar](https://github.com/mlc-ai/xgrammar) (optional `--grammar` build), [Zig](https://ziglang.org),

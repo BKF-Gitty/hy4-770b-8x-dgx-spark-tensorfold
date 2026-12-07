@@ -22,6 +22,7 @@ the verify-width effect described in the README; *numerics change*, results diff
 | BF16 tensor-parallel sums | Every partial being summed (attention o_proj, dense MLP, MoE, drafter FFN) was already BF16. The engine widened it to FP32, all-reduced it, and cast it straight back. It now sums in BF16, with fused BF16 add and cast kernels. | code 29.0 -> 33.8, prefill 700 -> 820 (8K), 508 -> 578 (60K) | numerics change. Quality 6/6 held. With `TF_HY4_ROCE8=1`, small sums use a strict rank-order FP32 sum with one BF16 rounding |
 | Configurable draft count | `pub const drafts = 6` becomes `TF_HY4_DRAFTS` (default 6, as upstream). | see the draft-count table in RESULTS | default unchanged |
 | Prefill scratch growth | The step scratch arena (`Model.take`) only walks forward through its blocks and never frees them, because captured graphs point into them. The indexer's score rows grow by one 2,048-row chunk each prompt pass, so every pass outgrew the existing blocks and stranded them: wasted memory grew with the square of the prompt length. A new block is now at least twice the largest one. | scratch after a 118K prompt: ~27 GiB -> 3.75 GiB; 128K context fits with 41 GiB free per node | bit-exact (allocation only) |
+| Drafter crash at the 2,048-token crossing | DFly's draft layers share the target's attention code. Once a draft step's keys outgrew the indexer's top-k (2,048), a draft layer took the DSA-indexed path, although it has no indexer, and read the indexer's step scratch (`shared_tok` / `shared_cnt`): the last target step's lists, since overwritten by the drafter's own buffers. The result was `CUDA_ERROR_ILLEGAL_ADDRESS` and a dead engine; any request that started under 2,048 tokens and generated past it could hit it (in practice around 2,042-2,048). Draft layers now carry a `draft` flag and attend causally over all keys instead. | no more crash; `scripts/cross2048.py` passes; draft acceptance past 2,048 unchanged | the target model's output is unchanged; drafts are verified as before |
 | Review fixes | (1) DFly graph replays no longer overwrite the target step's `hn` / `local`. (2) A malformed switch fails every rank together, not just one. (3) FP8 activation quantizer: a near-zero row max no longer makes NaN codes. (4) An FP8 activation cache keyed on a raw device pointer was removed (it could serve stale data). (5) An alignment check was added on the float4 path of `rank_sum`. | correctness | (1), (3) and (4) fix wrong results; the others change nothing measurable |
 
 ## Behind switches, in the order they were added
@@ -117,6 +118,47 @@ the verify-width effect described in the README; *numerics change*, results diff
 - **Exactness:** **bit-exact**: code/prose/json outputs had identical hashes across 0/1/3, and the GPU harness ran
   1,540 checks with 0 failures (`tests/test_roce_fast.cu`).
 
+### `TF_HY4_INDEX_SPLIT=1`: the DSA indexer's rows split across ranks (prefill)
+- **What:** in a prompt step of 64+ rows, rank r scores and selects top-2048 for rows `r*per .. r*per+per-1`
+  (`per = ceil(n / 8)`), at its own device position, into a padded `8 * per` list buffer. One in-place NCCL
+  all-gather then gives every rank the full lists. The 21 full indexer layers split; the shared layers reuse the
+  gathered lists as before.
+- **Why:** the indexer ran replicated on all 8 ranks, and its cost grows with depth: an nsys profile of a deep
+  prefill put the scores and select at the top of the kernel list.
+- **Effect** (with `FAST_SELECT`): 60K 1,102 -> 1,229 tok/s, 118K 957 -> 1,199.
+- **Exactness:** **bit-exact**. `tests/test_index_split.cu` compares every byte of the lists and scores, block by
+  block, against the whole-step path (odd block widths, short and empty last blocks, both scoring kernels).
+
+### `TF_HY4_FAST_SELECT=1`: radix top-k select
+- **What:** `tf_hy4_dsa_select_fast` finds each row's top 2,048 keys with a radix select over order-preserving keys
+  in one read of the scores, then writes them in ascending index order, matching the old kernel's contract (NaN
+  lowest, -0.0 below +0.0, ties to the lower index).
+- **Effect:** 4.7-4.9x faster at 64K-128K keys; 0.5-0.7x below ~16K keys, which costs tenths of a ms.
+- **Exactness:** **bit-exact**: `tests/test_dsa_select.cu` checks every byte of every row against the old kernel and
+  sampled rows against a host reference, on random, tie-heavy, monotonic and recency-shaped scores.
+
+### `TF_HY4_SEQ_PARALLEL=1`: sequence-parallel prefill sums
+- **What:** in prompt steps of 1,024+ rows, each layer's attention and MoE sum becomes a reduce-scatter. Each rank
+  then runs hc_post, hc_pre and the norm on its own `ceil(n / 8)` rows, and one all-gather rebuilds the full
+  activations before the next layer's projections. The last pass broadcasts only the final row (it needs one row).
+- **Why:** after the indexer split, the hyper-connection math (4 streams per row) and the full all-reduces were
+  the largest replicated prefill work left.
+- **Effect:** 8K 1,266 -> 1,480, 60K 1,229 -> 1,421, 118K 1,199 -> 1,388 tok/s.
+- **Exactness:** **numerics change**: NCCL's reduce-scatter adds partials in a different order than its all-reduce.
+  The row blocking itself is bit-exact (`tests/sp_harness.cu`, which uses one fixed sum order for both paths).
+  Quality 6/6, needles 3/3, the 2,048 regression and the soak all passed.
+
+### `TF_HY4_COMBINE_FIX=1`: folded MoE combine (prefill)
+- **What:** the prompt MoE ran the shared expert through a one-expert "combine" (a copy) and then a separate add.
+  The copy is skipped and the add is folded into the routed combine kernel.
+- **Effect:** 8K 1,480 -> 1,519, 60K 1,421 -> 1,455, 118K 1,388 -> 1,411 tok/s.
+- **Exactness:** **bit-exact** (`tests/sp_harness.cu`: 0 mismatches; the skipped copy differs only in the sign of
+  zeros, which the add erases).
+
+### Rank agreement for the new switches
+The four prefill switches have their own startup agreement word (bits 0-3; bits 28-31 flag a malformed value), so
+they cannot collide with the older switches' bits, and rank 0's values win as before.
+
 ## Tried and not included
 
 | idea | result | why not included |
@@ -126,6 +168,7 @@ the verify-width effect described in the README; *numerics change*, results diff
 | Routed split-K / TP experts on the EP layout (`TF_HY4_ROUTED_SPLIT`, `TF_HY4_ROUTED_TP`) | 2.5-4 ms/round; TP variant matched MOE_TP on decode | superseded by `TF_HY4_MOE_TP` (better prefill) |
 | `TF_NVFP4_DECODE_WARPS=1` | no change (126.5 ms) | the shared gate-up was latency-bound; fixed by split-K instead |
 | Retuned round-cost model | no measurable change | default kept |
+| DFly snapshot of the full indexer layers (a fix variant for the 2,048 crash that let drafts use the indexed path) | no acceptance gain over the simple fix | more code and memory for nothing |
 
 ## How each change was made
 
@@ -149,7 +192,9 @@ Real bugs the reviews caught:
 - a send-queue overflow under selective signaling at world 2 and 4, plus a CPU-pinning edge case (both in `ROCE_FAST`);
 - the DFly graph replay clobbering the target's hidden state, a NaN from the FP8 activation quantizer, and a stale
   pointer-keyed cache;
-- undefined behaviour on a malformed agreement word (`ATTN_PROJ`).
+- undefined behaviour on a malformed agreement word (`ATTN_PROJ`);
+- the 2,048-token drafter crash (first blamed on the loop guard; the crash log and a minimal repro showed the
+  draft layers reading indexer scratch they never filled).
 
 The reviews were checked as well. One review finding (a RoCE GID-type check) was wrong and was withdrawn. A
 community survey's comparison numbers were found to be invented, so they were re-verified against the sources
