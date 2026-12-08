@@ -21,7 +21,9 @@ Builds are cumulative and named as in the trial logs:
 - **stack4** = stack3 + GLUE;
 - **stack5** = stack4 + ROCE_FAST;
 - **stk6** = stack5 + prefill scratch fix (section 12); **stk7** = stk6 + the 2,048-crossing drafter fix;
-  **stk8** = stk7 + INDEX_SPLIT + FAST_SELECT; **stk9** = stk8 + SEQ_PARALLEL + COMBINE_FIX. Patch 0002 is stk9.
+  **stk8** = stk7 + INDEX_SPLIT + FAST_SELECT; **stk9** = stk8 + SEQ_PARALLEL + COMBINE_FIX;
+- **stk10** = stk9 + DECODE_INDEX + `ATTN_PROJ=2`; **stk11** = stk10 + the drafter key-order fix;
+  **stk12** = stk11 + SELECT_SPLIT + DRAFT_HEAD (section 14). Patch 0002 is stk12.
 
 ## 1. Starting point (upstream + 0001, 2026-12-06)
 
@@ -192,8 +194,11 @@ measured run did.
 | stack4 `GLUE=all` | 135 | 0 | 1,805 s | 25 GiB | 55.1 (n=33) | 33.8 | 70.3 | 45.0 | 73 s first, then 55 s |
 | stack5 `ROCE_FAST=3` | 147 | 0 | 1,811 s | 32 GiB | 57.8 (n=36) | 35.1 (n=36) | 73.0 (n=36) | 47.1 (n=36) | 72.1 s first, then 54.6 / 54.4 s |
 | stk9, 128K context, 16K thinking budget | 147 | 0 | 1,809 s | 43 GiB | 57.9 (n=36) | 35.4 (n=36) | 72.9 (n=36) | 47.5 (n=36) | 63.6 s first, then 41.7 / 41.4 s |
+| stk10 | 157 | 0 | 1,810 s | 43 GiB | 60.0 | 37.1 | 75.9 | 49.4 | |
+| stk12 | 165 | 0 | 1,804 s | 42 GiB | 62.9 (n=41) | 37.9 (n=41) | 68.5 (n=40) | 53.6 (n=40) | 41.7 / 42.2 / 42.0 s |
 
-The guard raised no alerts in either soak. During the stack4 soak, a stack5 build ran on the hub at the same time.
+The guard raised no alerts in any soak. stk12's tool replies were 29 tokens against stk10's 16 (the model's output
+changed with the drafts), so its lower tool tok/s is reply length, not speed: 29 tokens in 1.1 s against 16 in 0.9 s. During the stack4 soak, a stack5 build ran on the hub at the same time.
 At idle while serving stack5, every node had 33-34 GiB available.
 
 ## 11. GPU harnesses (on GB10)
@@ -207,6 +212,10 @@ At idle while serving stack5, every node had 33-34 GiB available.
 | `test_dsa_select` | ALL CHECKS PASSED: every byte vs the old select, sampled rows vs host; nk 8K-131K, k 1-2048, ties, NaN/signed zeros |
 | `test_index_split` | ALL CASES PASSED: 28 cases (n 9-2048, short and empty blocks, V1/V2 scores, old/fast select) |
 | `sp_harness` | PASS: SP rows n = 1,024 / 1,642 / 2,048, 0 mismatches; folded combine 0 mismatches |
+| `test_dsa_decode_v2` | PASS: 288 checks, every byte of v2 scores vs v1 at 1-8 rows; 719 -> 157 us at 118K keys x 7 rows |
+| `test_dfly_tokens` | PASS: 1,200/1,200 (contents and order vs host, 20 launches); the old kernel failed 40 of 60 |
+| `test_dsa_select_split` | ALL CHECKS PASSED: 398 (rows 1-8, nk 2K-131K, k 1-2048, ties, NaN/signed zeros, poisoned scratch, graph replay) |
+| `test_draft_head` | PASS: quantizer bounds, FP8 GEMV vs FP64 reference, argmax agreement 126/128, 10-run + graph determinism; 0.758 -> 0.383 ms |
 
 `test_dsa_select` timings (2,048 rows, k 2,048, median of 9), old select vs radix select:
 
@@ -260,3 +269,37 @@ Before the warm-up step was added, the 8K prompt was the first request after sta
 (graph capture and page cache), so those 8K cells are left out. "think" dropped from ~55 to ~45 tok/s on the
 later rows because the model thought ~3x longer on the same prompt (1,235-1,345 tokens instead of ~440), and long
 thinking has lower draft acceptance; the decode path is the same.
+
+## 14. Decode at depth (stk9 -> stk12)
+
+`scripts/decab.py`: the same fixed requests on every build: short code / prose / JSON, then follow-ups with ~30K
+and ~118K tokens already in context (600 tokens each). ms/round = decode time / rounds. All builds: quality 6/6,
+the 2,048 regression ALL PASS, 42+ GiB available on every node.
+
+| build + switches | code | prose | json | 30K code | 30K prose | 118K code | 118K prose |
+|---|---|---|---|---|---|---|---|
+| stk9 | 73.8 | 55.1 | 74.8 | 85.5 | 63.7 | 97.8 | 66.3 |
+| stk10 (`DECODE_INDEX`, `ATTN_PROJ=2`) | 70.9 | 51.9 | 72.0 | 79.6 | 59.2 | 86.1 | 62.1 |
+| stk10 + `SELECT_SPLIT` | 70.8 | 52.0 | 72.0 | 80.0 | 57.3 | 84.4 | 59.1 |
+| stk10 + `DRAFT_HEAD` | 68.0 | 50.2 | 68.4 | 77.3 | 55.8 | 81.8 | 61.6 |
+| **stk12 (both + key-order fix)** | **68.3** | **50.3** | **68.6** | **76.6** | **56.7** | **81.2** | **60.0** |
+
+Short-prompt output hashes were identical for stk9, stk10 and stk10 + `SELECT_SPLIT` (bit-exact changes);
+`DRAFT_HEAD` changes the drafts, so its hashes differ (lossless). stk12 bench (`scripts/bench.py`): code 58.6, prose
+35.6, JSON 57.9, think 50.1 tok/s; cold prefill 1,500 (8K) / 1,441 (60K) / 1,412 (118K) tok/s; 118K needles 3/3.
+
+**Repeatability at depth.** Pairs of fresh starts with the same request sequence (`scripts/decab.py`'s 30K and 118K
+follow-ups, 300 tokens):
+
+| setting | 30K code | 30K prose | 118K code | 118K prose |
+|---|---|---|---|---|
+| recommended (`DRAFTS=auto`) | differ | differ | differ | differ |
+| `HY4_NO_DRAFTS=1` | same | same | same | same |
+| `TF_HY4_DRAFTS=6` | same | same | same | same |
+| `TF_HY4_SEQ_PARALLEL=0` | differ | differ | differ | differ |
+| `TF_HY4_DECODE_INDEX=0` | differ | differ | differ | differ |
+
+So the variation enters through the adaptive draft depth: at a fixed depth the output is identical, but the number
+of drafts the drafter proposes still differs slightly between runs, and in `auto` mode that changes the depth
+choices and so the verify widths. The key-order race fixed in stk11 was one source; the rest is not found yet.
+

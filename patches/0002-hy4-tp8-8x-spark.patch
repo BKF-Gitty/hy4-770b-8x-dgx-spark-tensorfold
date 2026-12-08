@@ -16,10 +16,10 @@ All new behaviour is behind TF_HY4_* environment switches (default off), except 
 listed in docs/CHANGES.md of the recipe repository (vectorized hyper-connection kernels, BF16
 tensor-parallel sums, and a few bug fixes).
 
-16 files changed, 7060 insertions(+), 357 deletions(-)
+16 files changed, 8430 insertions(+), 372 deletions(-)
 
 diff --git a/zig/kernels/cuda/hy4_flash.cu b/zig/kernels/cuda/hy4_flash.cu
-index b5176e3..73b5332 100644
+index b5176e3b7..848b1f764 100644
 --- a/zig/kernels/cuda/hy4_flash.cu
 +++ b/zig/kernels/cuda/hy4_flash.cu
 @@ -45,92 +45,459 @@ extern "C" __global__ void __launch_bounds__(128) tf_hy4_expand_v_256(const __nv
@@ -836,7 +836,43 @@ index b5176e3..73b5332 100644
  // Expert parallel picks: ids lo..lo+count-1 to this rank's 0..count-1, the others to `count` (skipped) at weight 0.
  extern "C" __global__ void __launch_bounds__(256) tf_hy4_own(int* picks, float* wts, int64_t n, int lo, int count) {
    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-@@ -722,3 +1358,2678 @@ extern "C" __global__ void __launch_bounds__(256) tf_hy4_dsa_select(const float*
+@@ -498,14 +1134,31 @@ extern "C" __global__ void __launch_bounds__(256) tf_hy4_dfly_tokens(const int*
+                                                                     int64_t w) {
+   const int64_t r = blockIdx.x, p = pos[0], s = slot[0];
+   const int n = snap_cnt[s];
++  // Ordered compaction (ballot + block prefix): the kept keys land in snapshot order on every run. An atomicAdd slot
++  // grab here made the list's order (and so the drafter's attention sums, its drafts and the verify widths) vary run to run.
+   __shared__ int kept;
++  __shared__ int wsum[8];  // blockDim.x == 256
++  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+   if (threadIdx.x == 0) kept = 0;
+   __syncthreads();
+-  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+-    const int t = snap_tok[s * 2048 + i];
+-    if (t >= 0 && t < p) tok[r * w + atomicAdd(&kept, 1)] = t;
++  for (int i0 = 0; i0 < n; i0 += 256) {
++    const int i = i0 + (int)threadIdx.x;
++    const int t = i < n ? snap_tok[s * 2048 + i] : -1;
++    const bool keep = i < n && t >= 0 && t < p;
++    const unsigned bal = __ballot_sync(0xffffffffu, keep);
++    if (lane == 0) wsum[warp] = __popc(bal);
++    __syncthreads();
++    int at = kept;
++    for (int j = 0; j < warp; ++j) at += wsum[j];
++    if (keep) tok[r * w + at + __popc(bal & ((1u << lane) - 1u))] = t;
++    __syncthreads();
++    if (threadIdx.x == 0) {
++      int add = 0;
++      for (int j = 0; j < 8; ++j) add += wsum[j];
++      kept += add;
++    }
++    __syncthreads();
+   }
+-  __syncthreads();
+   if (threadIdx.x <= r) tok[r * w + kept + threadIdx.x] = (int)(p + threadIdx.x);
+   if (threadIdx.x == 0) cnt[r] = kept + (int)r + 1;
+ }
+@@ -722,3 +1375,3787 @@ extern "C" __global__ void __launch_bounds__(256) tf_hy4_dsa_select(const float*
    }
    if (t == 0) cnt[r] = k;
  }
@@ -1206,6 +1242,803 @@ index b5176e3..73b5332 100644
 +    compact<true>(s_key, s_idx, hist, wsum, &sh_prefix, &sh_need, &sh_bincnt, buf_len, k, tok_row);
 +  }
 +  if (t == 0) cnt[r] = k;
++}
++
++// Multi-CTA split top-K selector for TF_HY4_SELECT_SPLIT=1 (few rows, k <= 2048, byte-identical to tf_hy4_dsa_select).
++// Splits each row [0, limit) into S <= 64 contiguous 4-aligned chunks across grid.x = S, grid.y = rows so decode/verify
++// steps (1..7 rows) saturate GB10's 48 SMs. Uses uninitialized caller scratch (m.buf, zero pre-clearing needed):
++//   1. hist1   (S x rows): L2-cached uint4 read of scores -> per-CTA 11-bit SMEM histogram -> scratch.
++//   2. resolve1 (rows)   : reduces S histograms, finds top-11-bit threshold + per-chunk gt/eq counts, selects mode:
++//                            - DONE (limit <= k or k <= 0; hist1 chunk 0 already wrote tok/cnt)
++//                            - SCATTER_GE (exact after 11 bits: pass2 scatters directly)
++//                            - EXTRACT (n_gt + n_eq <= 4096: pass2 extracts to scratch, last CTA runs compact<true>)
++//                            - RADIX2 (general > 4096 ties: 11-bit pass2 + 10-bit pass3 + exact scatter)
++//   3. pass2   (S x rows): executes SCATTER_GE, EXTRACT+compact, or RADIX2+resolve2 (last-CTA atomic barrier).
++//   4. pass3   (S x rows): executes RADIX3+resolve3 when needed (early-returns otherwise).
++//   5. scatter (S x rows): scatters final ascending indices using exact per-chunk offsets/quotas (early-returns if done).
++namespace hy4_dsa_sel_split {
++
++constexpr int T = hy4_dsa_sel_fast::T;
++constexpr int W = hy4_dsa_sel_fast::W;
++constexpr int CAP = hy4_dsa_sel_fast::CAP;  // 4096
++constexpr int MAX_SPLITS = 64;
++
++enum Mode : uint32_t {
++  MODE_DONE = 0u,
++  MODE_SCATTER_GE = 1u,
++  MODE_EXTRACT = 2u,
++  MODE_RADIX2 = 3u,
++  MODE_RADIX3 = 4u,
++  MODE_SCATTER_GE_LATE = 5u,
++  MODE_SCATTER_EXACT = 6u,
++};
++
++struct alignas(128) RowMeta {
++  uint32_t mode;
++  uint32_t prefix;
++  uint32_t rem_need;
++  uint32_t total_cand;
++  uint32_t done2;
++  uint32_t done3;
++  uint32_t pad[2];
++  uint32_t gt_chunk[MAX_SPLITS];
++  uint32_t eq_chunk[MAX_SPLITS];
++  uint32_t out_offset[MAX_SPLITS];
++  uint32_t eq_take[MAX_SPLITS];
++  uint32_t take_chunk[MAX_SPLITS];
++};
++static_assert(sizeof(RowMeta) == 1408, "RowMeta size must match cuda.zig select_split_row_meta_bytes");
++
++__device__ __forceinline__ size_t meta_bytes_for(int rows) {
++  const size_t raw = static_cast<size_t>(rows) * sizeof(RowMeta);
++  return (raw + 255u) & ~size_t(255u);
++}
++
++__device__ __forceinline__ RowMeta* row_meta(void* scratch, int64_t r) {
++  return reinterpret_cast<RowMeta*>(scratch) + r;
++}
++
++__device__ __forceinline__ uint32_t* work_row(void* scratch, int rows, int splits, int64_t r) {
++  const size_t work_u32 = static_cast<size_t>(splits > 4 ? splits : 4) * 2048u;
++  uint8_t* base = reinterpret_cast<uint8_t*>(scratch) + meta_bytes_for(rows);
++  return reinterpret_cast<uint32_t*>(base) + static_cast<size_t>(r) * work_u32;
++}
++
++__device__ __forceinline__ void chunk_bounds(int64_t limit, int s, int splits, int64_t& lo, int64_t& hi) {
++  const int64_t raw = (limit + splits - 1) / splits;
++  const int64_t chunk = (raw + 3) & ~int64_t(3);
++  lo = static_cast<int64_t>(s) * chunk;
++  if (lo > limit) lo = limit;
++  hi = lo + chunk;
++  if (hi > limit) hi = limit;
++}
++
++__device__ __forceinline__ int active_splits(int64_t limit, int splits) {
++  const int64_t raw = (limit + splits - 1) / splits;
++  const int64_t chunk = (raw + 3) & ~int64_t(3);
++  const int64_t a = (limit + chunk - 1) / chunk;
++  return a < splits ? static_cast<int>(a) : splits;
++}
++
++__device__ __forceinline__ uint32_t atom_acq_rel_add_gpu(uint32_t* p, uint32_t v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++  uint32_t old;
++  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
++               : "=r"(old)
++               : "l"(p), "r"(v)
++               : "memory");
++  return old;
++#else
++  __threadfence();
++  uint32_t old = atomicAdd(p, v);
++  __threadfence();
++  return old;
++#endif
++}
++
++__device__ __forceinline__ uint32_t ld_cg_u32(const uint32_t* p) {
++#if defined(__CUDA_ARCH__)
++  uint32_t v;
++  asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++  return v;
++#else
++  return *p;
++#endif
++}
++
++__device__ __forceinline__ uint4 ld_cg_u4(const uint32_t* p) {
++#if defined(__CUDA_ARCH__)
++  uint4 v;
++  asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
++               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++               : "l"(p)
++               : "memory");
++  return v;
++#else
++  return *reinterpret_cast<const uint4*>(p);
++#endif
++}
++
++__device__ __forceinline__ void load_u4_keys(const uint32_t* __restrict__ row, int64_t idx, int64_t hi,
++                                             bool aligned4, uint32_t& u0, uint32_t& u1, uint32_t& u2, uint32_t& u3,
++                                             bool& in0, bool& in1, bool& in2, bool& in3) {
++  in0 = idx + 0 < hi;
++  in1 = idx + 1 < hi;
++  in2 = idx + 2 < hi;
++  in3 = idx + 3 < hi;
++  uint4 raw = make_uint4(0u, 0u, 0u, 0u);
++  if (aligned4 && in3) {
++    raw = *reinterpret_cast<const uint4*>(row + idx);
++  } else {
++    if (in0) raw.x = row[idx + 0];
++    if (in1) raw.y = row[idx + 1];
++    if (in2) raw.z = row[idx + 2];
++    if (in3) raw.w = row[idx + 3];
++  }
++  u0 = in0 ? hy4_dsa_sel_fast::order_key_u32(raw.x) : 0u;
++  u1 = in1 ? hy4_dsa_sel_fast::order_key_u32(raw.y) : 0u;
++  u2 = in2 ? hy4_dsa_sel_fast::order_key_u32(raw.z) : 0u;
++  u3 = in3 ? hy4_dsa_sel_fast::order_key_u32(raw.w) : 0u;
++}
++
++template <int BINS>
++__device__ __forceinline__ void hist_add_bin(uint32_t* s_hist, int b, unsigned below) {
++  if (__any_sync(0xffffffffu, b < BINS)) {
++    const unsigned same = __match_any_sync(0xffffffffu, b);
++    if (b < BINS && (same & below) == 0u) atomicAdd(&s_hist[b], static_cast<uint32_t>(__popc(same)));
++  }
++}
++
++template <int BITS>
++__device__ __forceinline__ void resolve_digit(const uint32_t* s_tot, uint32_t rem_need,
++                                              uint32_t (*wsum)[W], uint32_t* sh_digit,
++                                              uint32_t* sh_rem, uint32_t* sh_bincnt) {
++  constexpr int BINS = 1 << BITS;
++  constexpr int PER = BINS / T;
++  const int t = threadIdx.x;
++  uint32_t h[PER];
++  uint32_t own = 0u;
++#pragma unroll
++  for (int j = 0; j < PER; ++j) {
++    const uint32_t c = s_tot[(BINS - 1) - PER * t - j];
++    h[j] = c;
++    own += c;
++  }
++  uint32_t total = 0u;
++  const uint32_t before = hy4_dsa_sel_fast::block_scan_u32(own, wsum, 0, &total);
++  const uint32_t after = before + own;
++  if (before < rem_need && after >= rem_need) {
++    uint32_t above = before;
++    uint32_t digit = 0u;
++    uint32_t bc = 0u;
++#pragma unroll
++    for (int j = 0; j < PER; ++j) {
++      if (above + h[j] >= rem_need) {
++        digit = static_cast<uint32_t>((BINS - 1) - PER * t - j);
++        bc = h[j];
++        break;
++      }
++      above += h[j];
++    }
++    *sh_digit = digit;
++    *sh_rem = rem_need - above;
++    *sh_bincnt = bc;
++  }
++  __syncthreads();
++}
++
++}  // namespace hy4_dsa_sel_split
++
++extern "C" __global__ void __launch_bounds__(256, 4) tf_hy4_dsa_select_split_hist1(
++    const float* __restrict__ scores, int* __restrict__ tok, int* __restrict__ cnt,
++    int64_t nk, const int* __restrict__ pos, int k, int splits, int rows, void* __restrict__ scratch) {
++  using namespace hy4_dsa_sel_split;
++  __shared__ __align__(16) uint32_t s_hist[2048];
++  const int s = blockIdx.x;
++  const int64_t r = blockIdx.y;
++  const int t = threadIdx.x;
++  const int lane = t & 31;
++  const unsigned below = (1u << lane) - 1u;
++  const int64_t vis = static_cast<int64_t>(pos[0]) + r + 1;
++  const int64_t limit = nk < vis ? nk : vis;
++
++  if (k <= 0) {
++    if (s == 0 && t == 0) cnt[r] = 0;
++    return;
++  }
++  if (limit <= k) {
++    if (s == 0) {
++      int* tok_row = tok + r * k;
++      for (int64_t i = t; i < limit; i += T) tok_row[i] = static_cast<int>(i);
++      if (t == 0) cnt[r] = static_cast<int>(limit);
++    }
++    return;
++  }
++
++  int64_t lo = 0, hi = 0;
++  chunk_bounds(limit, s, splits, lo, hi);
++  if (lo >= hi) return;
++
++#pragma unroll
++  for (int b = t; b < 2048; b += T) s_hist[b] = 0u;
++  __syncthreads();
++
++  const uint32_t* row = reinterpret_cast<const uint32_t*>(scores + r * nk);
++  const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
++  for (int64_t base = lo; base < hi; base += 1024) {
++    const int64_t idx = base + static_cast<int64_t>(t) * 4;
++    uint32_t u0, u1, u2, u3;
++    bool in0, in1, in2, in3;
++    load_u4_keys(row, idx, hi, aligned4, u0, u1, u2, u3, in0, in1, in2, in3);
++    hist_add_bin<2048>(s_hist, in0 ? static_cast<int>(u0 >> 21) : 2048, below);
++    hist_add_bin<2048>(s_hist, in1 ? static_cast<int>(u1 >> 21) : 2048, below);
++    hist_add_bin<2048>(s_hist, in2 ? static_cast<int>(u2 >> 21) : 2048, below);
++    hist_add_bin<2048>(s_hist, in3 ? static_cast<int>(u3 >> 21) : 2048, below);
++  }
++  __syncthreads();
++
++  uint4* dst4 = reinterpret_cast<uint4*>(work_row(scratch, rows, splits, r) + static_cast<size_t>(s) * 2048u);
++  const uint4* src4 = reinterpret_cast<const uint4*>(s_hist);
++  dst4[t] = src4[t];
++  dst4[t + 256] = src4[t + 256];
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_hy4_dsa_select_split_resolve1(
++    int64_t nk, const int* __restrict__ pos, int k, int splits, int rows, void* __restrict__ scratch) {
++  using namespace hy4_dsa_sel_split;
++  __shared__ __align__(16) uint32_t s_tot[2048];
++  __shared__ uint32_t wsum[2][W];
++  __shared__ uint32_t sh_digit, sh_rem, sh_bincnt;
++  __shared__ uint32_t s_gt[MAX_SPLITS], s_eq[MAX_SPLITS];
++
++  const int64_t r = blockIdx.x;
++  const int t = threadIdx.x;
++  const int lane = t & 31;
++  const int warp = t >> 5;
++  RowMeta* meta = row_meta(scratch, r);
++  const int64_t vis = static_cast<int64_t>(pos[0]) + r + 1;
++  const int64_t limit = nk < vis ? nk : vis;
++
++  if (k <= 0 || limit <= k) {
++    if (t == 0) meta->mode = MODE_DONE;
++    return;
++  }
++
++  const int act = active_splits(limit, splits);
++  const uint32_t* wbase = work_row(scratch, rows, splits, r);
++  uint4 acc0 = make_uint4(0u, 0u, 0u, 0u);
++  uint4 acc1 = make_uint4(0u, 0u, 0u, 0u);
++  for (int s = 0; s < act; ++s) {
++    const uint4* h4 = reinterpret_cast<const uint4*>(wbase + static_cast<size_t>(s) * 2048u);
++    const uint4 v0 = h4[t];
++    const uint4 v1 = h4[t + 256];
++    acc0.x += v0.x; acc0.y += v0.y; acc0.z += v0.z; acc0.w += v0.w;
++    acc1.x += v1.x; acc1.y += v1.y; acc1.z += v1.z; acc1.w += v1.w;
++  }
++  uint4* tot4 = reinterpret_cast<uint4*>(s_tot);
++  tot4[t] = acc0;
++  tot4[t + 256] = acc1;
++  __syncthreads();
++
++  resolve_digit<11>(s_tot, static_cast<uint32_t>(k), wsum, &sh_digit, &sh_rem, &sh_bincnt);
++  const uint32_t digit = sh_digit;
++  const uint32_t rem = sh_rem;
++  const uint32_t bincnt = sh_bincnt;
++
++  for (int s = warp; s < splits; s += W) {
++    if (s < act) {
++      const uint32_t* hs = wbase + static_cast<size_t>(s) * 2048u;
++      uint32_t gsum = 0u;
++      for (uint32_t b = digit + 1u + static_cast<uint32_t>(lane); b < 2048u; b += 32u) {
++        gsum += hs[b];
++      }
++#pragma unroll
++      for (int o = 16; o > 0; o >>= 1) gsum += __shfl_xor_sync(0xffffffffu, gsum, o);
++      if (lane == 0) {
++        s_gt[s] = gsum;
++        s_eq[s] = hs[digit];
++      }
++    } else if (lane == 0) {
++      s_gt[s] = 0u;
++      s_eq[s] = 0u;
++    }
++  }
++  __syncthreads();
++
++  if (t == 0) {
++    const uint32_t n_gt = static_cast<uint32_t>(k) - rem;
++    const uint32_t n_cand = n_gt + bincnt;
++    meta->prefix = digit << 21;
++    meta->rem_need = rem;
++    meta->total_cand = n_cand;
++    meta->done2 = 0u;
++    meta->done3 = 0u;
++    if (rem == bincnt) {
++      meta->mode = MODE_SCATTER_GE;
++      uint32_t off = 0u;
++      for (int s = 0; s < splits; ++s) {
++        const uint32_t tk = s_gt[s] + s_eq[s];
++        meta->gt_chunk[s] = s_gt[s];
++        meta->eq_chunk[s] = s_eq[s];
++        meta->out_offset[s] = off;
++        meta->take_chunk[s] = tk;
++        meta->eq_take[s] = s_eq[s];
++        off += tk;
++      }
++    } else if (n_cand <= static_cast<uint32_t>(CAP)) {
++      meta->mode = MODE_EXTRACT;
++      uint32_t off = 0u;
++      for (int s = 0; s < splits; ++s) {
++        const uint32_t tk = s_gt[s] + s_eq[s];
++        meta->gt_chunk[s] = s_gt[s];
++        meta->eq_chunk[s] = s_eq[s];
++        meta->out_offset[s] = off;
++        meta->take_chunk[s] = tk;
++        meta->eq_take[s] = 0u;
++        off += tk;
++      }
++    } else {
++      meta->mode = MODE_RADIX2;
++      for (int s = 0; s < splits; ++s) {
++        meta->gt_chunk[s] = s_gt[s];
++        meta->eq_chunk[s] = s_eq[s];
++        meta->out_offset[s] = 0u;
++        meta->take_chunk[s] = 0u;
++        meta->eq_take[s] = 0u;
++      }
++    }
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_hy4_dsa_select_split_pass2(
++    const float* __restrict__ scores, int* __restrict__ tok, int* __restrict__ cnt,
++    int64_t nk, const int* __restrict__ pos, int k, int splits, int rows, void* __restrict__ scratch) {
++  using namespace hy4_dsa_sel_split;
++  __shared__ __align__(16) uint32_t s_key[CAP];
++  __shared__ __align__(16) int s_idx[CAP];
++  __shared__ __align__(16) uint32_t s_hist[2048];
++  __shared__ uint32_t wsum[2][W];
++  __shared__ uint32_t sh_prefix, sh_digit, sh_rem, sh_bincnt;
++  __shared__ int sh_need, sh_bc, sh_is_last;
++  __shared__ uint32_t s_gt[MAX_SPLITS], s_eq[MAX_SPLITS];
++
++  const int s = blockIdx.x;
++  const int64_t r = blockIdx.y;
++  const int t = threadIdx.x;
++  const int lane = t & 31;
++  const int warp = t >> 5;
++  const unsigned below = (1u << lane) - 1u;
++
++  RowMeta* meta = row_meta(scratch, r);
++  const uint32_t mode = meta->mode;
++  if (mode == MODE_DONE) return;
++
++  const int64_t vis = static_cast<int64_t>(pos[0]) + r + 1;
++  const int64_t limit = nk < vis ? nk : vis;
++  const uint32_t* row = reinterpret_cast<const uint32_t*>(scores + r * nk);
++  const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
++  uint32_t* wbase = work_row(scratch, rows, splits, r);
++
++  if (mode == MODE_SCATTER_GE) {
++    if (s == 0 && t == 0) cnt[r] = k;
++    const uint32_t tk = meta->take_chunk[s];
++    if (tk == 0u) return;
++    const uint32_t thresh = meta->prefix;
++    int* tok_row = tok + r * k;
++    uint32_t run_take = meta->out_offset[s];
++    int64_t lo = 0, hi = 0;
++    chunk_bounds(limit, s, splits, lo, hi);
++    int slot = 0;
++    for (int64_t base = lo; base < hi; base += 1024) {
++      const int64_t idx = base + static_cast<int64_t>(t) * 4;
++      uint32_t u0, u1, u2, u3;
++      bool in0, in1, in2, in3;
++      load_u4_keys(row, idx, hi, aligned4, u0, u1, u2, u3, in0, in1, in2, in3);
++      const bool m0 = in0 && (u0 >= thresh);
++      const bool m1 = in1 && (u1 >= thresh);
++      const bool m2 = in2 && (u2 >= thresh);
++      const bool m3 = in3 && (u3 >= thresh);
++      const uint32_t c = static_cast<uint32_t>(m0) + static_cast<uint32_t>(m1) +
++                         static_cast<uint32_t>(m2) + static_cast<uint32_t>(m3);
++      uint32_t all_take = 0u;
++      uint32_t at = run_take + hy4_dsa_sel_fast::block_scan_u32(c, wsum, slot, &all_take);
++      slot ^= 1;
++      if (c != 0u) {
++        if (m0) tok_row[at++] = static_cast<int>(idx + 0);
++        if (m1) tok_row[at++] = static_cast<int>(idx + 1);
++        if (m2) tok_row[at++] = static_cast<int>(idx + 2);
++        if (m3) tok_row[at++] = static_cast<int>(idx + 3);
++      }
++      run_take += all_take;
++    }
++    return;
++  }
++
++  if (mode == MODE_EXTRACT) {
++    uint32_t* cand_key = wbase;
++    int* cand_idx = reinterpret_cast<int*>(wbase + CAP);
++    const uint32_t tk = meta->take_chunk[s];
++    if (tk > 0u) {
++      const uint32_t thresh = meta->prefix;
++      uint32_t run_take = meta->out_offset[s];
++      int64_t lo = 0, hi = 0;
++      chunk_bounds(limit, s, splits, lo, hi);
++      int slot = 0;
++      for (int64_t base = lo; base < hi; base += 1024) {
++        const int64_t idx = base + static_cast<int64_t>(t) * 4;
++        uint32_t u0, u1, u2, u3;
++        bool in0, in1, in2, in3;
++        load_u4_keys(row, idx, hi, aligned4, u0, u1, u2, u3, in0, in1, in2, in3);
++        const bool m0 = in0 && (u0 >= thresh);
++        const bool m1 = in1 && (u1 >= thresh);
++        const bool m2 = in2 && (u2 >= thresh);
++        const bool m3 = in3 && (u3 >= thresh);
++        const uint32_t c = static_cast<uint32_t>(m0) + static_cast<uint32_t>(m1) +
++                           static_cast<uint32_t>(m2) + static_cast<uint32_t>(m3);
++        uint32_t all_take = 0u;
++        uint32_t at = run_take + hy4_dsa_sel_fast::block_scan_u32(c, wsum, slot, &all_take);
++        slot ^= 1;
++        if (c != 0u) {
++          if (m0) { cand_key[at] = u0; cand_idx[at] = static_cast<int>(idx + 0); ++at; }
++          if (m1) { cand_key[at] = u1; cand_idx[at] = static_cast<int>(idx + 1); ++at; }
++          if (m2) { cand_key[at] = u2; cand_idx[at] = static_cast<int>(idx + 2); ++at; }
++          if (m3) { cand_key[at] = u3; cand_idx[at] = static_cast<int>(idx + 3); ++at; }
++        }
++        run_take += all_take;
++      }
++    }
++    __syncthreads();
++    if (t == 0) {
++      const uint32_t old = atom_acq_rel_add_gpu(&meta->done2, 1u);
++      sh_is_last = (old == static_cast<uint32_t>(splits - 1)) ? 1 : 0;
++    }
++    __syncthreads();
++    if (!sh_is_last) return;
++
++    const int N = static_cast<int>(meta->total_cand);
++    for (int i = t; i < N; i += T) {
++      s_key[i] = ld_cg_u32(&cand_key[i]);
++      s_idx[i] = static_cast<int>(ld_cg_u32(reinterpret_cast<const uint32_t*>(&cand_idx[i])));
++    }
++    __syncthreads();
++    int* tok_row = tok + r * k;
++    if (N == k) {
++      for (int i = t; i < k; i += T) tok_row[i] = s_idx[i];
++    } else {
++      hy4_dsa_sel_fast::compact<true>(s_key, s_idx, s_hist, wsum, &sh_prefix, &sh_need, &sh_bc, N, k, tok_row);
++    }
++    if (t == 0) {
++      cnt[r] = k;
++      meta->mode = MODE_DONE;
++    }
++    return;
++  }
++
++  // MODE_RADIX2: 11-bit histogram on bits [20..10] for keys matching prefix1.
++  if (mode != MODE_RADIX2) return;
++  const uint32_t eq1_s = meta->eq_chunk[s];
++  const uint32_t prefix1 = meta->prefix;
++  if (eq1_s > 0u) {
++#pragma unroll
++    for (int b = t; b < 2048; b += T) s_hist[b] = 0u;
++    __syncthreads();
++    int64_t lo = 0, hi = 0;
++    chunk_bounds(limit, s, splits, lo, hi);
++    for (int64_t base = lo; base < hi; base += 1024) {
++      const int64_t idx = base + static_cast<int64_t>(t) * 4;
++      uint32_t u0, u1, u2, u3;
++      bool in0, in1, in2, in3;
++      load_u4_keys(row, idx, hi, aligned4, u0, u1, u2, u3, in0, in1, in2, in3);
++      hist_add_bin<2048>(s_hist, (in0 && ((u0 & 0xFFE00000u) == prefix1)) ? static_cast<int>((u0 >> 10) & 0x7FFu) : 2048, below);
++      hist_add_bin<2048>(s_hist, (in1 && ((u1 & 0xFFE00000u) == prefix1)) ? static_cast<int>((u1 >> 10) & 0x7FFu) : 2048, below);
++      hist_add_bin<2048>(s_hist, (in2 && ((u2 & 0xFFE00000u) == prefix1)) ? static_cast<int>((u2 >> 10) & 0x7FFu) : 2048, below);
++      hist_add_bin<2048>(s_hist, (in3 && ((u3 & 0xFFE00000u) == prefix1)) ? static_cast<int>((u3 >> 10) & 0x7FFu) : 2048, below);
++    }
++    __syncthreads();
++    uint4* dst4 = reinterpret_cast<uint4*>(wbase + static_cast<size_t>(s) * 2048u);
++    const uint4* src4 = reinterpret_cast<const uint4*>(s_hist);
++    dst4[t] = src4[t];
++    dst4[t + 256] = src4[t + 256];
++  }
++  __syncthreads();
++  if (t == 0) {
++    const uint32_t old = atom_acq_rel_add_gpu(&meta->done2, 1u);
++    sh_is_last = (old == static_cast<uint32_t>(splits - 1)) ? 1 : 0;
++  }
++  __syncthreads();
++  if (!sh_is_last) return;
++
++  uint4 acc0 = make_uint4(0u, 0u, 0u, 0u);
++  uint4 acc1 = make_uint4(0u, 0u, 0u, 0u);
++  for (int i = 0; i < splits; ++i) {
++    if (meta->eq_chunk[i] == 0u) continue;
++    const uint32_t* hi_ptr = wbase + static_cast<size_t>(i) * 2048u;
++    const uint4 v0 = ld_cg_u4(hi_ptr + static_cast<size_t>(t) * 4u);
++    const uint4 v1 = ld_cg_u4(hi_ptr + static_cast<size_t>(t + 256) * 4u);
++    acc0.x += v0.x; acc0.y += v0.y; acc0.z += v0.z; acc0.w += v0.w;
++    acc1.x += v1.x; acc1.y += v1.y; acc1.z += v1.z; acc1.w += v1.w;
++  }
++  uint4* tot4 = reinterpret_cast<uint4*>(s_hist);
++  tot4[t] = acc0;
++  tot4[t + 256] = acc1;
++  __syncthreads();
++
++  resolve_digit<11>(s_hist, meta->rem_need, wsum, &sh_digit, &sh_rem, &sh_bincnt);
++  const uint32_t digit2 = sh_digit;
++  const uint32_t rem2 = sh_rem;
++  const uint32_t bincnt2 = sh_bincnt;
++
++  for (int i = warp; i < splits; i += W) {
++    if (meta->eq_chunk[i] > 0u) {
++      const uint32_t* hs = wbase + static_cast<size_t>(i) * 2048u;
++      uint32_t gsum = 0u;
++      for (uint32_t b = digit2 + 1u + static_cast<uint32_t>(lane); b < 2048u; b += 32u) {
++        gsum += ld_cg_u32(&hs[b]);
++      }
++#pragma unroll
++      for (int o = 16; o > 0; o >>= 1) gsum += __shfl_xor_sync(0xffffffffu, gsum, o);
++      if (lane == 0) {
++        s_gt[i] = gsum;
++        s_eq[i] = ld_cg_u32(&hs[digit2]);
++      }
++    } else if (lane == 0) {
++      s_gt[i] = 0u;
++      s_eq[i] = 0u;
++    }
++  }
++  __syncthreads();
++
++  if (t == 0) {
++    const uint32_t prefix2 = prefix1 | (digit2 << 10);
++    meta->prefix = prefix2;
++    meta->rem_need = rem2;
++    if (rem2 == bincnt2) {
++      meta->mode = MODE_SCATTER_GE_LATE;
++      uint32_t off = 0u;
++      for (int i = 0; i < splits; ++i) {
++        const uint32_t gt_tot = meta->gt_chunk[i] + s_gt[i];
++        const uint32_t tk = gt_tot + s_eq[i];
++        meta->gt_chunk[i] = gt_tot;
++        meta->eq_chunk[i] = s_eq[i];
++        meta->out_offset[i] = off;
++        meta->take_chunk[i] = tk;
++        meta->eq_take[i] = s_eq[i];
++        off += tk;
++      }
++    } else {
++      meta->mode = MODE_RADIX3;
++      for (int i = 0; i < splits; ++i) {
++        meta->gt_chunk[i] += s_gt[i];
++        meta->eq_chunk[i] = s_eq[i];
++      }
++    }
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(256, 4) tf_hy4_dsa_select_split_pass3(
++    const float* __restrict__ scores, int64_t nk, const int* __restrict__ pos,
++    int k, int splits, int rows, void* __restrict__ scratch) {
++  using namespace hy4_dsa_sel_split;
++  __shared__ __align__(16) uint32_t s_hist[1024];
++  __shared__ uint32_t wsum[2][W];
++  __shared__ uint32_t sh_digit, sh_rem, sh_bincnt;
++  __shared__ int sh_is_last;
++  __shared__ uint32_t s_gt[MAX_SPLITS], s_eq[MAX_SPLITS];
++
++  const int s = blockIdx.x;
++  const int64_t r = blockIdx.y;
++  const int t = threadIdx.x;
++  const int lane = t & 31;
++  const int warp = t >> 5;
++  const unsigned below = (1u << lane) - 1u;
++
++  RowMeta* meta = row_meta(scratch, r);
++  if (meta->mode != MODE_RADIX3) return;
++  (void)k;
++
++  const uint32_t eq2_s = meta->eq_chunk[s];
++  const uint32_t prefix2 = meta->prefix;
++  uint32_t* wbase = work_row(scratch, rows, splits, r);
++
++  if (eq2_s > 0u) {
++#pragma unroll
++    for (int b = t; b < 1024; b += T) s_hist[b] = 0u;
++    __syncthreads();
++    const int64_t vis = static_cast<int64_t>(pos[0]) + r + 1;
++    const int64_t limit = nk < vis ? nk : vis;
++    const uint32_t* row = reinterpret_cast<const uint32_t*>(scores + r * nk);
++    const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
++    int64_t lo = 0, hi = 0;
++    chunk_bounds(limit, s, splits, lo, hi);
++    for (int64_t base = lo; base < hi; base += 1024) {
++      const int64_t idx = base + static_cast<int64_t>(t) * 4;
++      uint32_t u0, u1, u2, u3;
++      bool in0, in1, in2, in3;
++      load_u4_keys(row, idx, hi, aligned4, u0, u1, u2, u3, in0, in1, in2, in3);
++      hist_add_bin<1024>(s_hist, (in0 && ((u0 & 0xFFFFFC00u) == prefix2)) ? static_cast<int>(u0 & 0x3FFu) : 1024, below);
++      hist_add_bin<1024>(s_hist, (in1 && ((u1 & 0xFFFFFC00u) == prefix2)) ? static_cast<int>(u1 & 0x3FFu) : 1024, below);
++      hist_add_bin<1024>(s_hist, (in2 && ((u2 & 0xFFFFFC00u) == prefix2)) ? static_cast<int>(u2 & 0x3FFu) : 1024, below);
++      hist_add_bin<1024>(s_hist, (in3 && ((u3 & 0xFFFFFC00u) == prefix2)) ? static_cast<int>(u3 & 0x3FFu) : 1024, below);
++    }
++    __syncthreads();
++    uint4* dst4 = reinterpret_cast<uint4*>(wbase + static_cast<size_t>(s) * 1024u);
++    const uint4* src4 = reinterpret_cast<const uint4*>(s_hist);
++    dst4[t] = src4[t];
++  }
++  __syncthreads();
++  if (t == 0) {
++    const uint32_t old = atom_acq_rel_add_gpu(&meta->done3, 1u);
++    sh_is_last = (old == static_cast<uint32_t>(splits - 1)) ? 1 : 0;
++  }
++  __syncthreads();
++  if (!sh_is_last) return;
++
++  uint4 acc = make_uint4(0u, 0u, 0u, 0u);
++  for (int i = 0; i < splits; ++i) {
++    if (meta->eq_chunk[i] == 0u) continue;
++    const uint4 v = ld_cg_u4(wbase + static_cast<size_t>(i) * 1024u + static_cast<size_t>(t) * 4u);
++    acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
++  }
++  reinterpret_cast<uint4*>(s_hist)[t] = acc;
++  __syncthreads();
++
++  resolve_digit<10>(s_hist, meta->rem_need, wsum, &sh_digit, &sh_rem, &sh_bincnt);
++  const uint32_t digit3 = sh_digit;
++  const uint32_t rem3 = sh_rem;
++
++  for (int i = warp; i < splits; i += W) {
++    if (meta->eq_chunk[i] > 0u) {
++      const uint32_t* hs = wbase + static_cast<size_t>(i) * 1024u;
++      uint32_t gsum = 0u;
++      for (uint32_t b = digit3 + 1u + static_cast<uint32_t>(lane); b < 1024u; b += 32u) {
++        gsum += ld_cg_u32(&hs[b]);
++      }
++#pragma unroll
++      for (int o = 16; o > 0; o >>= 1) gsum += __shfl_xor_sync(0xffffffffu, gsum, o);
++      if (lane == 0) {
++        s_gt[i] = gsum;
++        s_eq[i] = ld_cg_u32(&hs[digit3]);
++      }
++    } else if (lane == 0) {
++      s_gt[i] = 0u;
++      s_eq[i] = 0u;
++    }
++  }
++  __syncthreads();
++
++  if (t == 0) {
++    meta->prefix = prefix2 | digit3;
++    meta->rem_need = rem3;
++    meta->mode = MODE_SCATTER_EXACT;
++    uint32_t off = 0u;
++    uint32_t eq_rem = rem3;
++    for (int i = 0; i < splits; ++i) {
++      const uint32_t gt_tot = meta->gt_chunk[i] + s_gt[i];
++      const uint32_t eq_i = s_eq[i];
++      const uint32_t eq_tk = (eq_i < eq_rem) ? eq_i : eq_rem;
++      eq_rem -= eq_tk;
++      const uint32_t tk = gt_tot + eq_tk;
++      meta->gt_chunk[i] = gt_tot;
++      meta->eq_chunk[i] = eq_i;
++      meta->eq_take[i] = eq_tk;
++      meta->out_offset[i] = off;
++      meta->take_chunk[i] = tk;
++      off += tk;
++    }
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(256, 4) tf_hy4_dsa_select_split_scatter(
++    const float* __restrict__ scores, int* __restrict__ tok, int* __restrict__ cnt,
++    int64_t nk, const int* __restrict__ pos, int k, int splits, int rows, void* __restrict__ scratch) {
++  using namespace hy4_dsa_sel_split;
++  __shared__ uint32_t wsum[2][W];
++
++  const int s = blockIdx.x;
++  const int64_t r = blockIdx.y;
++  const int t = threadIdx.x;
++  (void)rows;
++
++  RowMeta* meta = row_meta(scratch, r);
++  const uint32_t mode = meta->mode;
++  if (mode != MODE_SCATTER_GE_LATE && mode != MODE_SCATTER_EXACT) return;
++  if (s == 0 && t == 0) cnt[r] = k;
++  const uint32_t tk = meta->take_chunk[s];
++  if (tk == 0u) return;
++
++  const uint32_t thresh = meta->prefix;
++  uint32_t run_take = meta->out_offset[s];
++  int* tok_row = tok + r * k;
++  const int64_t vis = static_cast<int64_t>(pos[0]) + r + 1;
++  const int64_t limit = nk < vis ? nk : vis;
++  const uint32_t* row = reinterpret_cast<const uint32_t*>(scores + r * nk);
++  const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
++  int64_t lo = 0, hi = 0;
++  chunk_bounds(limit, s, splits, lo, hi);
++
++  const uint32_t eq_quota = meta->eq_take[s];
++  const uint32_t eq_total = meta->eq_chunk[s];
++  if (mode == MODE_SCATTER_GE_LATE || eq_quota == eq_total) {
++    int slot = 0;
++    for (int64_t base = lo; base < hi; base += 1024) {
++      const int64_t idx = base + static_cast<int64_t>(t) * 4;
++      uint32_t u0, u1, u2, u3;
++      bool in0, in1, in2, in3;
++      load_u4_keys(row, idx, hi, aligned4, u0, u1, u2, u3, in0, in1, in2, in3);
++      const bool m0 = in0 && (u0 >= thresh);
++      const bool m1 = in1 && (u1 >= thresh);
++      const bool m2 = in2 && (u2 >= thresh);
++      const bool m3 = in3 && (u3 >= thresh);
++      const uint32_t c = static_cast<uint32_t>(m0) + static_cast<uint32_t>(m1) +
++                         static_cast<uint32_t>(m2) + static_cast<uint32_t>(m3);
++      uint32_t all_take = 0u;
++      uint32_t at = run_take + hy4_dsa_sel_fast::block_scan_u32(c, wsum, slot, &all_take);
++      slot ^= 1;
++      if (c != 0u) {
++        if (m0) tok_row[at++] = static_cast<int>(idx + 0);
++        if (m1) tok_row[at++] = static_cast<int>(idx + 1);
++        if (m2) tok_row[at++] = static_cast<int>(idx + 2);
++        if (m3) tok_row[at++] = static_cast<int>(idx + 3);
++      }
++      run_take += all_take;
++    }
++  } else if (eq_quota == 0u) {
++    int slot = 0;
++    for (int64_t base = lo; base < hi; base += 1024) {
++      const int64_t idx = base + static_cast<int64_t>(t) * 4;
++      uint32_t u0, u1, u2, u3;
++      bool in0, in1, in2, in3;
++      load_u4_keys(row, idx, hi, aligned4, u0, u1, u2, u3, in0, in1, in2, in3);
++      const bool m0 = in0 && (u0 > thresh);
++      const bool m1 = in1 && (u1 > thresh);
++      const bool m2 = in2 && (u2 > thresh);
++      const bool m3 = in3 && (u3 > thresh);
++      const uint32_t c = static_cast<uint32_t>(m0) + static_cast<uint32_t>(m1) +
++                         static_cast<uint32_t>(m2) + static_cast<uint32_t>(m3);
++      uint32_t all_take = 0u;
++      uint32_t at = run_take + hy4_dsa_sel_fast::block_scan_u32(c, wsum, slot, &all_take);
++      slot ^= 1;
++      if (c != 0u) {
++        if (m0) tok_row[at++] = static_cast<int>(idx + 0);
++        if (m1) tok_row[at++] = static_cast<int>(idx + 1);
++        if (m2) tok_row[at++] = static_cast<int>(idx + 2);
++        if (m3) tok_row[at++] = static_cast<int>(idx + 3);
++      }
++      run_take += all_take;
++    }
++  } else {
++    uint32_t run_eq = 0u;
++    for (int64_t base = lo; base < hi; base += 1024) {
++      const int64_t idx = base + static_cast<int64_t>(t) * 4;
++      uint32_t u0, u1, u2, u3;
++      bool in0, in1, in2, in3;
++      load_u4_keys(row, idx, hi, aligned4, u0, u1, u2, u3, in0, in1, in2, in3);
++      const bool eq0 = in0 && (u0 == thresh), gt0 = in0 && (u0 > thresh);
++      const bool eq1 = in1 && (u1 == thresh), gt1 = in1 && (u1 > thresh);
++      const bool eq2 = in2 && (u2 == thresh), gt2 = in2 && (u2 > thresh);
++      const bool eq3 = in3 && (u3 == thresh), gt3 = in3 && (u3 > thresh);
++      const uint32_t eqs = static_cast<uint32_t>(eq0) + static_cast<uint32_t>(eq1) +
++                           static_cast<uint32_t>(eq2) + static_cast<uint32_t>(eq3);
++      uint32_t all_eq = 0u;
++      uint32_t seen = run_eq + hy4_dsa_sel_fast::block_scan_u32(eqs, wsum, 0, &all_eq);
++      const bool tk0 = gt0 || (eq0 && seen < eq_quota); if (eq0) ++seen;
++      const bool tk1 = gt1 || (eq1 && seen < eq_quota); if (eq1) ++seen;
++      const bool tk2 = gt2 || (eq2 && seen < eq_quota); if (eq2) ++seen;
++      const bool tk3 = gt3 || (eq3 && seen < eq_quota);
++      const uint32_t c = static_cast<uint32_t>(tk0) + static_cast<uint32_t>(tk1) +
++                         static_cast<uint32_t>(tk2) + static_cast<uint32_t>(tk3);
++      uint32_t all_take = 0u;
++      uint32_t at = run_take + hy4_dsa_sel_fast::block_scan_u32(c, wsum, 1, &all_take);
++      if (c != 0u) {
++        if (tk0) tok_row[at++] = static_cast<int>(idx + 0);
++        if (tk1) tok_row[at++] = static_cast<int>(idx + 1);
++        if (tk2) tok_row[at++] = static_cast<int>(idx + 2);
++        if (tk3) tok_row[at++] = static_cast<int>(idx + 3);
++      }
++      run_eq += all_eq;
++      run_take += all_take;
++    }
++  }
 +}
 +
 +// DFly confidence head: out[r] = dot(h[r], w) + bias for r in 0..rows-1 (h bf16 [rows][D], w fp32 [D]).
@@ -3515,8 +4348,320 @@ index b5176e3..73b5332 100644
 +    }
 +  }
 +}
++
++// ============================================================================
++// TF_HY4_DRAFT_HEAD: per-row FP8 E4M3 lm_head quantizer and GEMV/GEMM (draft tokens only)
++// ============================================================================
++namespace hy4_fp8_head {
++
++__device__ __forceinline__ uint4 ld_cs_u4(const uint4* ptr) {
++  uint4 v;
++  asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
++      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++      : "l"(ptr));
++  return v;
++}
++
++__device__ __forceinline__ void cvt_e4m3x4_to_f32x4(uint32_t w4, float (&f)[4]) {
++  const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w4 & 0xFFFFu), __NV_E4M3);
++  const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w4 >> 16), __NV_E4M3);
++  f[0] = __half2float(*reinterpret_cast<const __half*>(&h0.x));
++  f[1] = __half2float(*reinterpret_cast<const __half*>(&h0.y));
++  f[2] = __half2float(*reinterpret_cast<const __half*>(&h1.x));
++  f[3] = __half2float(*reinterpret_cast<const __half*>(&h1.y));
++}
++
++__device__ __forceinline__ uint32_t u4_word(const uint4& v, int q) {
++  return (q == 0) ? v.x : ((q == 1) ? v.y : ((q == 2) ? v.z : v.w));
++}
++
++template <int BM, int RN>
++__device__ __forceinline__ void fp8_head_body(
++    const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ scales,
++    float* __restrict__ y, int N, int K, int ldx) {
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int n0 = ((int)blockIdx.x * 4 + warp) * RN;
++  if (n0 >= N) return;
++
++  float acc[RN][BM];
++#pragma unroll
++  for (int rn = 0; rn < RN; ++rn) {
++#pragma unroll
++    for (int m = 0; m < BM; ++m) acc[rn][m] = 0.0f;
++  }
++
++  const bool vec_ok = ((K & 15) == 0) && ((BM == 1) || ((ldx & 3) == 0)) &&
++                      ((((uintptr_t)w | (uintptr_t)x) & 15) == 0);
++  if (vec_ok) {
++    const int k16_end = K >> 4;
++    if constexpr (BM == 1) {
++      const uint4* x8 = reinterpret_cast<const uint4*>(x);
++      for (int k16 = lane; k16 < k16_end; k16 += 32) {
++        uint4 wr[RN];
++#pragma unroll
++        for (int rn = 0; rn < RN; ++rn) {
++          if (n0 + rn < N) {
++            const uint4* wp = reinterpret_cast<const uint4*>(w + (int64_t)(n0 + rn) * K);
++            wr[rn] = ld_cs_u4(wp + k16);
++          } else {
++            wr[rn] = make_uint4(0u, 0u, 0u, 0u);
++          }
++        }
++        const uint4 xr0 = __ldg(&x8[k16 * 2 + 0]);
++        const uint4 xr1 = __ldg(&x8[k16 * 2 + 1]);
++        const __nv_bfloat16* xh0 = reinterpret_cast<const __nv_bfloat16*>(&xr0);
++        const __nv_bfloat16* xh1 = reinterpret_cast<const __nv_bfloat16*>(&xr1);
++        float xf[16];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++          xf[j] = __bfloat162float(xh0[j]);
++          xf[8 + j] = __bfloat162float(xh1[j]);
++        }
++#pragma unroll
++        for (int rn = 0; rn < RN; ++rn) {
++          float a = acc[rn][0];
++          float wf[4];
++          cvt_e4m3x4_to_f32x4(wr[rn].x, wf);
++          a = __fmaf_rn(wf[0], xf[0], a);
++          a = __fmaf_rn(wf[1], xf[1], a);
++          a = __fmaf_rn(wf[2], xf[2], a);
++          a = __fmaf_rn(wf[3], xf[3], a);
++          cvt_e4m3x4_to_f32x4(wr[rn].y, wf);
++          a = __fmaf_rn(wf[0], xf[4], a);
++          a = __fmaf_rn(wf[1], xf[5], a);
++          a = __fmaf_rn(wf[2], xf[6], a);
++          a = __fmaf_rn(wf[3], xf[7], a);
++          cvt_e4m3x4_to_f32x4(wr[rn].z, wf);
++          a = __fmaf_rn(wf[0], xf[8], a);
++          a = __fmaf_rn(wf[1], xf[9], a);
++          a = __fmaf_rn(wf[2], xf[10], a);
++          a = __fmaf_rn(wf[3], xf[11], a);
++          cvt_e4m3x4_to_f32x4(wr[rn].w, wf);
++          a = __fmaf_rn(wf[0], xf[12], a);
++          a = __fmaf_rn(wf[1], xf[13], a);
++          a = __fmaf_rn(wf[2], xf[14], a);
++          a = __fmaf_rn(wf[3], xf[15], a);
++          acc[rn][0] = a;
++        }
++      }
++    } else {
++      const int64_t ldx4 = (int64_t)(ldx >> 2);
++      const uint2* x4 = reinterpret_cast<const uint2*>(x);
++      for (int k16 = lane; k16 < k16_end; k16 += 32) {
++        uint4 wr[RN];
++#pragma unroll
++        for (int rn = 0; rn < RN; ++rn) {
++          if (n0 + rn < N) {
++            const uint4* wp = reinterpret_cast<const uint4*>(w + (int64_t)(n0 + rn) * K);
++            wr[rn] = ld_cs_u4(wp + k16);
++          } else {
++            wr[rn] = make_uint4(0u, 0u, 0u, 0u);
++          }
++        }
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++          float wf[RN][4];
++#pragma unroll
++          for (int rn = 0; rn < RN; ++rn) cvt_e4m3x4_to_f32x4(u4_word(wr[rn], q), wf[rn]);
++          const int64_t xoff = (int64_t)k16 * 4 + q;
++#pragma unroll
++          for (int m = 0; m < BM; ++m) {
++            const uint2 xr = __ldg(&x4[(int64_t)m * ldx4 + xoff]);
++            const __nv_bfloat16* xh = reinterpret_cast<const __nv_bfloat16*>(&xr);
++            const float x0 = __bfloat162float(xh[0]);
++            const float x1 = __bfloat162float(xh[1]);
++            const float x2 = __bfloat162float(xh[2]);
++            const float x3 = __bfloat162float(xh[3]);
++#pragma unroll
++            for (int rn = 0; rn < RN; ++rn) {
++              float a = acc[rn][m];
++              a = __fmaf_rn(wf[rn][0], x0, a);
++              a = __fmaf_rn(wf[rn][1], x1, a);
++              a = __fmaf_rn(wf[rn][2], x2, a);
++              a = __fmaf_rn(wf[rn][3], x3, a);
++              acc[rn][m] = a;
++            }
++          }
++        }
++      }
++    }
++  } else {
++    for (int k = lane; k < K; k += 32) {
++      float wf[RN];
++#pragma unroll
++      for (int rn = 0; rn < RN; ++rn) {
++        if (n0 + rn < N) {
++          const __half_raw hr = __nv_cvt_fp8_to_halfraw(w[(int64_t)(n0 + rn) * K + k], __NV_E4M3);
++          wf[rn] = __half2float(*reinterpret_cast<const __half*>(&hr));
++        } else {
++          wf[rn] = 0.0f;
++        }
++      }
++#pragma unroll
++      for (int m = 0; m < BM; ++m) {
++        const float xv = __bfloat162float(x[(int64_t)m * ldx + k]);
++#pragma unroll
++        for (int rn = 0; rn < RN; ++rn) acc[rn][m] = __fmaf_rn(wf[rn], xv, acc[rn][m]);
++      }
++    }
++  }
++
++#pragma unroll
++  for (int rn = 0; rn < RN; ++rn) {
++    const int n = n0 + rn;
++    if (n < N) {
++      const float sc = (lane == 0) ? scales[n] : 0.0f;
++#pragma unroll
++      for (int m = 0; m < BM; ++m) {
++        float v = acc[rn][m];
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++        if (lane == 0) y[(int64_t)m * N + n] = __fmul_rn(v, sc);
++      }
++    }
++  }
++}
++
++}  // namespace hy4_fp8_head
++
++// Per-row BF16 -> row-major FP8 E4M3 weight quantizer (TF_HY4_DRAFT_HEAD=1).
++// One 256-thread block per row r in 0..N-1: computes amax over finite entries, stores scales[r] = amax / 448
++// (1.0f if amax <= 1e-30f, with all-zero codes so 0 * inf / NaN cannot occur), and writes E4M3 codes rounded
++// to nearest-even and saturated to +-448 (never writing E4M3 NaN 0x7F/0xFF).
++extern "C" __global__ void __launch_bounds__(256) tf_hy4_quant_rows_fp8(
++    const __nv_bfloat16* __restrict__ w, uint8_t* __restrict__ codes,
++    float* __restrict__ scales, int64_t N, int64_t K) {
++  __shared__ float s_max[8];
++  const int64_t r = (int64_t)blockIdx.x;
++  if (r >= N || K <= 0) return;
++  const int tid = threadIdx.x;
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  const __nv_bfloat16* wr = w + r * K;
++  uint8_t* cr = codes + r * K;
++
++  float amax = 0.0f;
++  const bool vec_rd = ((K & 7) == 0) && (((uintptr_t)wr & 15) == 0);
++  if (vec_rd) {
++    const int64_t k8_end = K >> 3;
++    const uint4* wr8 = reinterpret_cast<const uint4*>(wr);
++    for (int64_t c8 = tid; c8 < k8_end; c8 += 256) {
++      const uint4 raw = wr8[c8];
++      const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&raw);
++#pragma unroll
++      for (int j = 0; j < 8; ++j) {
++        const float v = __bfloat162float(h[j]);
++        if (isfinite(v)) amax = fmaxf(amax, fabsf(v));
++      }
++    }
++  } else {
++    for (int64_t c = tid; c < K; c += 256) {
++      const float v = __bfloat162float(wr[c]);
++      if (isfinite(v)) amax = fmaxf(amax, fabsf(v));
++    }
++  }
++#pragma unroll
++  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++  if (lane == 0) s_max[warp] = amax;
++  __syncthreads();
++  if (warp == 0) {
++    float v = (lane < 8) ? s_max[lane] : 0.0f;
++#pragma unroll
++    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    if (lane == 0) {
++      s_max[0] = (v > 1e-30f) ? (448.0f / v) : 0.0f;
++      scales[r] = (v > 1e-30f) ? (v / 448.0f) : 1.0f;
++    }
++  }
++  __syncthreads();
++
++  const float inv_scale = s_max[0];
++  const bool vec_wr = vec_rd && ((K & 15) == 0) && (((uintptr_t)cr & 15) == 0);
++  if (vec_wr) {
++    const int64_t k16_end = K >> 4;
++    const uint4* wr8 = reinterpret_cast<const uint4*>(wr);
++    uint4* out16 = reinterpret_cast<uint4*>(cr);
++    if (inv_scale == 0.0f) {
++      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
++      for (int64_t c16 = tid; c16 < k16_end; c16 += 256) out16[c16] = z;
++    } else {
++      for (int64_t c16 = tid; c16 < k16_end; c16 += 256) {
++        const uint4 raw0 = wr8[c16 * 2 + 0];
++        const uint4 raw1 = wr8[c16 * 2 + 1];
++        const __nv_bfloat16* h0 = reinterpret_cast<const __nv_bfloat16*>(&raw0);
++        const __nv_bfloat16* h1 = reinterpret_cast<const __nv_bfloat16*>(&raw1);
++        uint8_t q[16];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++          const float v0 = __bfloat162float(h0[j]);
++          const float v1 = __bfloat162float(h1[j]);
++          const float f0 = isfinite(v0) ? __fmul_rn(v0, inv_scale) : 0.0f;
++          const float f1 = isfinite(v1) ? __fmul_rn(v1, inv_scale) : 0.0f;
++          q[j] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(f0, __NV_SATFINITE, __NV_E4M3));
++          q[8 + j] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(f1, __NV_SATFINITE, __NV_E4M3));
++        }
++        const uint32_t w0 = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
++                            (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
++        const uint32_t w1 = static_cast<uint32_t>(q[4]) | (static_cast<uint32_t>(q[5]) << 8) |
++                            (static_cast<uint32_t>(q[6]) << 16) | (static_cast<uint32_t>(q[7]) << 24);
++        const uint32_t w2 = static_cast<uint32_t>(q[8]) | (static_cast<uint32_t>(q[9]) << 8) |
++                            (static_cast<uint32_t>(q[10]) << 16) | (static_cast<uint32_t>(q[11]) << 24);
++        const uint32_t w3 = static_cast<uint32_t>(q[12]) | (static_cast<uint32_t>(q[13]) << 8) |
++                            (static_cast<uint32_t>(q[14]) << 16) | (static_cast<uint32_t>(q[15]) << 24);
++        out16[c16] = make_uint4(w0, w1, w2, w3);
++      }
++    }
++  } else {
++    if (inv_scale == 0.0f) {
++      for (int64_t c = tid; c < K; c += 256) cr[c] = 0u;
++    } else {
++      for (int64_t c = tid; c < K; c += 256) {
++        const float v = __bfloat162float(wr[c]);
++        const float f = isfinite(v) ? __fmul_rn(v, inv_scale) : 0.0f;
++        cr[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(f, __NV_SATFINITE, __NV_E4M3));
++      }
++    }
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_hy4_fp8_head_m1(
++    const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ scales,
++    float* __restrict__ y, int M, int N, int K, int ldx) {
++  (void)M;
++  hy4_fp8_head::fp8_head_body<1, 4>(x, w, scales, y, N, K, ldx);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_hy4_fp8_head_m4(
++    const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ scales,
++    float* __restrict__ y, int M, int N, int K, int ldx) {
++  const int m0 = (int)blockIdx.y * 4;
++  const int rem = M - m0;
++  if (rem <= 0) return;
++  const __nv_bfloat16* xm = x + (int64_t)m0 * ldx;
++  float* ym = y + (int64_t)m0 * N;
++  if (rem == 1)
++    hy4_fp8_head::fp8_head_body<1, 4>(xm, w, scales, ym, N, K, ldx);
++  else if (rem == 2)
++    hy4_fp8_head::fp8_head_body<2, 4>(xm, w, scales, ym, N, K, ldx);
++  else if (rem == 3)
++    hy4_fp8_head::fp8_head_body<3, 4>(xm, w, scales, ym, N, K, ldx);
++  else
++    hy4_fp8_head::fp8_head_body<4, 4>(xm, w, scales, ym, N, K, ldx);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_hy4_fp8_head_m7(
++    const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ scales,
++    float* __restrict__ y, int M, int N, int K, int ldx) {
++  if (M == 5)
++    hy4_fp8_head::fp8_head_body<5, 2>(x, w, scales, y, N, K, ldx);
++  else if (M == 6)
++    hy4_fp8_head::fp8_head_body<6, 2>(x, w, scales, y, N, K, ldx);
++  else
++    hy4_fp8_head::fp8_head_body<7, 2>(x, w, scales, y, N, K, ldx);
++}
 diff --git a/zig/src/cuda/nccl.zig b/zig/src/cuda/nccl.zig
-index c1248b7..062e105 100644
+index c1248b72d..062e1059c 100644
 --- a/zig/src/cuda/nccl.zig
 +++ b/zig/src/cuda/nccl.zig
 @@ -62,6 +62,8 @@ pub const Api = struct {
@@ -3529,7 +4674,7 @@ index c1248b7..062e105 100644
      ncclSend: *const fn (D, usize, DataType, c_int, Comm, abi.Stream) callconv(.c) R,
      ncclRecv: *const fn (D, usize, DataType, c_int, Comm, abi.Stream) callconv(.c) R,
 diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
-index 1dbf21c..b9104f8 100644
+index 1dbf21c3f..b9104f819 100644
 --- a/zig/src/cuda/roce.zig
 +++ b/zig/src/cuda/roce.zig
 @@ -1,6 +1,7 @@
@@ -4141,7 +5286,7 @@ index 1dbf21c..b9104f8 100644
 +    }
 +}
 diff --git a/zig/src/cuda/roce_verbs.zig b/zig/src/cuda/roce_verbs.zig
-index 1d7a7bd..d0eb235 100644
+index 1d7a7bdf3..d0eb23577 100644
 --- a/zig/src/cuda/roce_verbs.zig
 +++ b/zig/src/cuda/roce_verbs.zig
 @@ -125,6 +125,19 @@ pub fn opsCall(comptime T: type, ctx: *Context, offset: usize) T {
@@ -4185,7 +5330,7 @@ index 1d7a7bd..d0eb235 100644
 +    return link_local orelse error.NoHca;
  }
 diff --git a/zig/src/cuda/tp_group.zig b/zig/src/cuda/tp_group.zig
-index b3ba2a9..d24a22a 100644
+index b3ba2a917..d24a22aa2 100644
 --- a/zig/src/cuda/tp_group.zig
 +++ b/zig/src/cuda/tp_group.zig
 @@ -4,6 +4,7 @@ const nccl = @import("nccl.zig");
@@ -4283,7 +5428,7 @@ index b3ba2a9..d24a22a 100644
 +    try std.testing.expectEqual(@as(usize, 43008), Fake.seen_count);
 +}
 diff --git a/zig/src/families/hy4_flash/cuda.zig b/zig/src/families/hy4_flash/cuda.zig
-index 808097e..7c6c115 100644
+index 808097ea4..6ae41b2ed 100644
 --- a/zig/src/families/hy4_flash/cuda.zig
 +++ b/zig/src/families/hy4_flash/cuda.zig
 @@ -27,6 +27,9 @@ fn cdiv(a: usize, b: usize) u32 {
@@ -4308,16 +5453,24 @@ index 808097e..7c6c115 100644
      own_fn: Function,
      window_fn: Function,
      put_fn: Function,
-@@ -52,21 +59,59 @@ pub const Kernels = struct {
+@@ -52,21 +59,71 @@ pub const Kernels = struct {
      idx_tokens: Function,
      layernorm: Function,
      dsa_scores: Function,
 +    dsa_scores_v2: Function,
      dsa_select: Function,
 +    dsa_select_fast: Function,
++    dsa_select_split_hist1: Function,
++    dsa_select_split_resolve1: Function,
++    dsa_select_split_pass2: Function,
++    dsa_select_split_pass3: Function,
++    dsa_select_split_scatter: Function,
 +    /// TF_HY4_FAST_SELECT (native.zig sets it once the ranks agree): dsaSelect runs tf_hy4_dsa_select_fast, the
 +    /// same lists in one read of the scores.
 +    fast_select: bool = false,
++    /// TF_HY4_SELECT_SPLIT (native.zig sets it once the ranks agree): dsaSelect spreads few-row decode select
++    /// across multiple CTAs per row via split 11/11/10-bit radix with a 2-pass SMEM extract fast path.
++    select_split: bool = false,
 +    mla_causal_v2: Function,
 +    mla_sparse_v2: Function,
 +    mla_decode_causal_split: Function,
@@ -4359,6 +5512,10 @@ index 808097e..7c6c115 100644
 +    roce_sum_f32_fn: Function,
 +    roce_sum_bf16_fn: Function,
 +    roce_sum_hc_post_fn: Function,
++    quant_rows_fp8: Function,
++    fp8_head_m1: Function,
++    fp8_head_m4: Function,
++    fp8_head_m7: Function,
  
      pub fn load(d: *const cuda.Driver) !Kernels {
          if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -4369,7 +5526,7 @@ index 808097e..7c6c115 100644
              .mod = mod,
              .absorb = try mod.function("tf_hy4_absorb_q_192"),
              .expand = try mod.function("tf_hy4_expand_v_256"),
-@@ -78,7 +123,11 @@ pub const Kernels = struct {
+@@ -78,7 +135,11 @@ pub const Kernels = struct {
              .bias_fn = try mod.function("tf_hy4_bias"),
              .add16_fn = try mod.function("tf_hy4_add16"),
              .add32_fn = try mod.function("tf_hy4_add32"),
@@ -4381,13 +5538,18 @@ index 808097e..7c6c115 100644
              .own_fn = try mod.function("tf_hy4_own"),
              .window_fn = try mod.function("tf_hy4_window"),
              .put_fn = try mod.function("tf_hy4_put"),
-@@ -90,16 +139,59 @@ pub const Kernels = struct {
+@@ -90,16 +151,68 @@ pub const Kernels = struct {
              .idx_tokens = try mod.function("tf_hy4_idx_tokens"),
              .layernorm = try mod.function("tf_hy4_layernorm"),
              .dsa_scores = try mod.function("tf_hy4_dsa_scores"),
 +            .dsa_scores_v2 = try mod.function("tf_hy4_dsa_scores_v2"),
              .dsa_select = try mod.function("tf_hy4_dsa_select"),
 +            .dsa_select_fast = try mod.function("tf_hy4_dsa_select_fast"),
++            .dsa_select_split_hist1 = try mod.function("tf_hy4_dsa_select_split_hist1"),
++            .dsa_select_split_resolve1 = try mod.function("tf_hy4_dsa_select_split_resolve1"),
++            .dsa_select_split_pass2 = try mod.function("tf_hy4_dsa_select_split_pass2"),
++            .dsa_select_split_pass3 = try mod.function("tf_hy4_dsa_select_split_pass3"),
++            .dsa_select_split_scatter = try mod.function("tf_hy4_dsa_select_split_scatter"),
 +            .mla_causal_v2 = try mod.function("tf_hy4_mla_causal_v2"),
 +            .mla_sparse_v2 = try mod.function("tf_hy4_mla_sparse_v2"),
 +            .mla_decode_causal_split = try mod.function("tf_hy4_mla_decode_causal_split"),
@@ -4433,6 +5595,10 @@ index 808097e..7c6c115 100644
 +            .roce_sum_f32_fn = try mod.function("tf_hy4_roce_sum_f32"),
 +            .roce_sum_bf16_fn = try mod.function("tf_hy4_roce_sum_bf16"),
 +            .roce_sum_hc_post_fn = try mod.function("tf_hy4_roce_sum_hc_post"),
++            .quant_rows_fp8 = try mod.function("tf_hy4_quant_rows_fp8"),
++            .fp8_head_m1 = try mod.function("tf_hy4_fp8_head_m1"),
++            .fp8_head_m4 = try mod.function("tf_hy4_fp8_head_m4"),
++            .fp8_head_m7 = try mod.function("tf_hy4_fp8_head_m7"),
          };
 +        inline for (.{ k.fp8w_gemm_f32, k.fp8w_gemm_bf16, k.fp8tc_gemm_f32, k.fp8tc_gemm_bf16 }) |f| {
 +            try f.allowDynamicShared(fp8_gemm_shared);
@@ -4441,7 +5607,7 @@ index 808097e..7c6c115 100644
      }
  
      pub fn unload(k: *Kernels) void {
-@@ -122,6 +214,62 @@ pub const Kernels = struct {
+@@ -122,6 +235,62 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.expand, .{ .grid = .{ .x = @intCast(heads), .y = 256 / 16, .z = cdiv(rows, rb) }, .block = .{ .x = 128 } }, s, &a);
      }
  
@@ -4504,7 +5670,7 @@ index 808097e..7c6c115 100644
      /// The chunks' partials merged with the per-head sink (fp32 [heads]) into out [rows][heads][512] bf16.
      pub fn mergeSink(k: *const Kernels, s: Stream, p: cuda.mla.Partials, sink: u64, out: u64, rows: usize, heads: usize, nch: usize) !void {
          var a: Args = .{};
-@@ -137,16 +285,91 @@ pub const Kernels = struct {
+@@ -137,16 +306,144 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.layernorm, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4517,6 +5683,7 @@ index 808097e..7c6c115 100644
          try cuda.launch.launch(k.dsa_scores, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(nk, 64) }, .block = .{ .x = 256 } }, s, &a);
      }
  
+-    pub fn dsaSelect(k: *const Kernels, s: Stream, scores: u64, tok: u64, cnt: u64, rows: usize, nk: usize, pos: u64, topk: usize) !void {
 +    /// Multi-row register-stationary Tensor-Core DSA scorer (8 rows x 64*tiles_per_cta keys, 0 ULP vs dsaScores).
 +    pub fn dsaScoresV2(k: *const Kernels, s: Stream, q: u64, w: u64, kc: u64, pos: u64, out: u64, rows: usize, nk: usize, scale: f32) !void {
 +        if (rows == 0 or nk == 0) return;
@@ -4586,9 +5753,62 @@ index 808097e..7c6c115 100644
 +
 +    /// tf_hy4_dsa_select_fast's candidate buffer holds the top-k and one 2,048-score tile (4,096 entries).
 +    pub const fast_select_max_topk: usize = 2048;
++    /// TF_HY4_SELECT_SPLIT: max rows per launch that spread each row across multiple CTAs (decode/verify 1..7 and
++    /// small batches up to 16 keep scores + histograms well inside L2 while saturating GB10's 48 SMs).
++    pub const select_split_max_rows: usize = 16;
++    /// Minimum nk where multi-CTA split beats single-CTA streaming select (below 8K keys, 1 CTA/row is already fast).
++    pub const select_split_min_nk: usize = 8192;
++    /// Maximum CTAs per row (must stay <= hy4_dsa_sel_split::MAX_SPLITS = 64 in hy4_flash.cu).
++    pub const select_split_max_splits: usize = 48;
++    /// Per-row metadata size in hy4_flash.cu (sizeof(hy4_dsa_sel_split::RowMeta), static_assert'd there).
++    const select_split_row_meta_bytes: usize = 1408;
 +
-     pub fn dsaSelect(k: *const Kernels, s: Stream, scores: u64, tok: u64, cnt: u64, rows: usize, nk: usize, pos: u64, topk: usize) !void {
++    /// CTAs per row for split DSA select, or 0 when dsaSelect takes its single-CTA-per-row path.
++    pub fn dsaSelectSplits(k: *const Kernels, rows: usize, nk: usize, topk: usize) usize {
++        if (!k.select_split or rows == 0 or rows > select_split_max_rows) return 0;
++        if (topk < 1 or topk > fast_select_max_topk or nk < select_split_min_nk or nk <= topk) return 0;
++        const max_by_nk = @max(@as(usize, 1), nk / 1024);
++        const target = (96 + rows - 1) / rows;
++        const splits = @min(select_split_max_splits, @min(target, max_by_nk));
++        return if (splits > 1) splits else 0;
++    }
++
++    /// Uninitialized scratch bytes (m.buf, 256-aligned) needed by dsaSelect for the split path; 0 otherwise.
++    pub fn dsaSelectScratchBytes(k: *const Kernels, rows: usize, nk: usize, topk: usize) usize {
++        const splits = k.dsaSelectSplits(rows, nk, topk);
++        if (splits == 0) return 0;
++        const meta_bytes = std.mem.alignForward(usize, rows * select_split_row_meta_bytes, 256);
++        const work_per_row = @max(splits, 4) * 2048 * 4;
++        return meta_bytes + rows * work_per_row;
++    }
++
++    pub fn dsaSelect(k: *const Kernels, s: Stream, scores: u64, tok: u64, cnt: u64, rows: usize, nk: usize, pos: u64, topk: usize, scratch: u64) !void {
 +        if (rows == 0) return;
++        const splits = k.dsaSelectSplits(rows, nk, topk);
++        if (splits > 1 and scratch != 0) {
++            const nk64 = i64of(nk);
++            const k_i32: c_int = @intCast(topk);
++            const sp_i32: c_int = @intCast(splits);
++            const rows_i32: c_int = @intCast(rows);
++            const grid_split: cuda.launch.Dim3 = .{ .x = @intCast(splits), .y = @intCast(rows) };
++            const blk: cuda.launch.Dim3 = .{ .x = 256 };
++            var a1: Args = .{};
++            inline for (.{ scores, tok, cnt, nk64, pos, k_i32, sp_i32, rows_i32, scratch }) |v| a1.add(v);
++            try cuda.launch.launch(k.dsa_select_split_hist1, .{ .grid = grid_split, .block = blk }, s, &a1);
++            var a2: Args = .{};
++            inline for (.{ nk64, pos, k_i32, sp_i32, rows_i32, scratch }) |v| a2.add(v);
++            try cuda.launch.launch(k.dsa_select_split_resolve1, .{ .grid = .{ .x = @intCast(rows) }, .block = blk }, s, &a2);
++            var a3: Args = .{};
++            inline for (.{ scores, tok, cnt, nk64, pos, k_i32, sp_i32, rows_i32, scratch }) |v| a3.add(v);
++            try cuda.launch.launch(k.dsa_select_split_pass2, .{ .grid = grid_split, .block = blk }, s, &a3);
++            var a4: Args = .{};
++            inline for (.{ scores, nk64, pos, k_i32, sp_i32, rows_i32, scratch }) |v| a4.add(v);
++            try cuda.launch.launch(k.dsa_select_split_pass3, .{ .grid = grid_split, .block = blk }, s, &a4);
++            var a5: Args = .{};
++            inline for (.{ scores, tok, cnt, nk64, pos, k_i32, sp_i32, rows_i32, scratch }) |v| a5.add(v);
++            try cuda.launch.launch(k.dsa_select_split_scatter, .{ .grid = grid_split, .block = blk }, s, &a5);
++            return;
++        }
          var a: Args = .{};
          inline for (.{ scores, tok, cnt, i64of(nk), pos, @as(c_int, @intCast(topk)) }) |v| a.add(v);
 -        try cuda.launch.launch(k.dsa_select, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
@@ -4597,7 +5817,7 @@ index 808097e..7c6c115 100644
      }
  
      pub fn rmsNorm(k: *const Kernels, s: Stream, x: u64, xs: usize, w: u64, out: u64, os: usize, rows: usize, n: usize, eps: f32) !void {
-@@ -175,6 +398,138 @@ pub const Kernels = struct {
+@@ -175,6 +472,138 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.norm16, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4736,7 +5956,7 @@ index 808097e..7c6c115 100644
      /// out [rows] fp32 rows os apart += bias (bf16 [n]).
      pub fn bias(k: *const Kernels, s: Stream, out: u64, os: usize, b: u64, rows: usize, n: usize) !void {
          var a: Args = .{};
-@@ -196,6 +551,16 @@ pub const Kernels = struct {
+@@ -196,6 +625,16 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.add32_fn, .{ .grid = .{ .x = cdiv(n, 256) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4753,7 +5973,40 @@ index 808097e..7c6c115 100644
      /// Expert parallel picks: this rank's experts lo..lo+count renumbered from 0, the others to `count` at weight 0.
      pub fn own(k: *const Kernels, s: Stream, picks: u64, wts: u64, n: usize, lo: usize, count: usize) !void {
          var a: Args = .{};
-@@ -266,6 +631,13 @@ pub const Kernels = struct {
+@@ -238,6 +677,32 @@ pub const Kernels = struct {
+         try cuda.launch.launch(k.amax_pick, .{ .grid = .{ .x = cdiv(rows, 128) }, .block = .{ .x = 128 } }, s, &a);
+     }
+ 
++    /// Quantize row-major bf16 [n][cols] into row-major E4M3 codes [n][cols] with per-row fp32 scales [n] (amax / 448).
++    pub fn quantRowsFp8(k: *const Kernels, s: Stream, w: u64, codes: u64, scales: u64, n: usize, cols: usize) !void {
++        if (n == 0 or cols == 0) return;
++        var a: Args = .{};
++        inline for (.{ w, codes, scales, i64of(n), i64of(cols) }) |v| a.add(v);
++        try cuda.launch.launch(k.quant_rows_fp8, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, s, &a);
++    }
++
++    /// Per-row FP8 E4M3 lm_head GEMV/GEMM (TF_HY4_DRAFT_HEAD=1): y [rows][n] fp32 = x [rows][cols] bf16 * (w [n][cols] e4m3 * scales [n]).
++    pub fn fp8Head(k: *const Kernels, s: Stream, x: u64, ldx: usize, w: u64, scales: u64, y: u64, rows: usize, n: usize, cols: usize) !void {
++        if (rows == 0 or n == 0) return;
++        var a: Args = .{};
++        a.add(x);
++        a.add(w);
++        a.add(scales);
++        a.add(y);
++        for ([_]usize{ rows, n, cols, if (rows == 1) cols else ldx }) |v| a.add(@as(c_int, @intCast(v)));
++        if (rows == 1) {
++            try cuda.launch.launch(k.fp8_head_m1, .{ .grid = .{ .x = cdiv(n, 16) }, .block = .{ .x = 128 } }, s, &a);
++        } else if (rows >= 5 and rows <= 7) {
++            try cuda.launch.launch(k.fp8_head_m7, .{ .grid = .{ .x = cdiv(n, 8) }, .block = .{ .x = 128 } }, s, &a);
++        } else {
++            try cuda.launch.launch(k.fp8_head_m4, .{ .grid = .{ .x = cdiv(n, 16), .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, s, &a);
++        }
++    }
++
+     /// The indexer's group keys: each of `rows` rows (at pos[0]..) that closes its group pools it into gk.
+     pub fn idxPool(k: *const Kernels, s: Stream, tk: u64, gk: u64, pos: u64, w: IdxPool, rows: usize, eps: f32) !void {
+         var a: Args = .{};
+@@ -266,6 +731,13 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.dfly_tokens, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4767,7 +6020,7 @@ index 808097e..7c6c115 100644
      /// a fp32 += b bf16 over n values.
      pub fn addb(k: *const Kernels, s: Stream, x: u64, b: u64, n: usize) !void {
          var a: Args = .{};
-@@ -273,6 +645,103 @@ pub const Kernels = struct {
+@@ -273,6 +745,103 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.addb_fn, .{ .grid = .{ .x = cdiv(n, 256) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4871,7 +6124,7 @@ index 808097e..7c6c115 100644
      /// out [rows][I] bf16 = silu(gate) up from gu [rows][2I] fp32 (gate first), clamped at limit (0: none).
      pub fn swiglu(k: *const Kernels, s: Stream, gu: u64, out: u64, rows: usize, inter: usize, limit: f32) !void {
          var a: Args = .{};
-@@ -280,6 +749,31 @@ pub const Kernels = struct {
+@@ -280,6 +849,31 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.swiglu_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
      }
  
@@ -4903,7 +6156,7 @@ index 808097e..7c6c115 100644
      /// Sigmoid routing: ids i32 and weights fp32 [rows][topk] from logits fp32 [rows][experts] and the fp32 bias.
      pub fn route(k: *const Kernels, s: Stream, logits: u64, b: u64, ids: u64, wts: u64, rows: usize, experts: usize, topk: usize, scale: f32) !void {
          var a: Args = .{};
-@@ -287,25 +781,87 @@ pub const Kernels = struct {
+@@ -287,25 +881,87 @@ pub const Kernels = struct {
          try cuda.launch.launch(k.route_fn, .{ .grid = .{ .x = cdiv(rows, 128) }, .block = .{ .x = 128 } }, s, &a);
      }
  
@@ -4999,7 +6252,7 @@ index 808097e..7c6c115 100644
  
      /// Engram's normed rows e [rows][16][96] bf16 from hash ids, an fp8 table with row scales or a bf16 table.
 diff --git a/zig/src/families/hy4_flash/dfly.zig b/zig/src/families/hy4_flash/dfly.zig
-index 1a961d0..a0b9265 100644
+index 1a961d05d..c5bbb1375 100644
 --- a/zig/src/families/hy4_flash/dfly.zig
 +++ b/zig/src/families/hy4_flash/dfly.zig
 @@ -6,15 +6,13 @@ const engine = @import("engine.zig");
@@ -5156,7 +6409,7 @@ index 1a961d0..a0b9265 100644
          };
      }
  
-@@ -89,111 +162,269 @@ pub const Draft = struct {
+@@ -89,112 +162,270 @@ pub const Draft = struct {
      }
  
      /// Gate rows lo..lo+n then up rows lo..lo+n as one lane weight: its outputs [gate | up], as swiglu reads them.
@@ -5473,12 +6726,14 @@ index 1a961d0..a0b9265 100644
              try k.addb(s, corr, h, hd);
              const ch = try m.buf(hd * 2);
              try k.castRows(s, corr, hd, ch, hd, 1, hd);
-+            // with TF_HY4_FAST_ROUND headIds may write one id past the row (d.out holds max_drafts + 1)
-             try m.headIds(ch, 1, d.out + j * 4);
+-            try m.headIds(ch, 1, d.out + j * 4);
++            // with TF_HY4_FAST_ROUND headIdsDraft may write one id past the row (d.out holds max_drafts + 1)
++            try m.headIdsDraft(ch, 1, d.out + j * 4);
          }
          return d.out;
+     }
 diff --git a/zig/src/families/hy4_flash/engine.zig b/zig/src/families/hy4_flash/engine.zig
-index 734e627..695e09a 100644
+index 734e6277c..6222ca880 100644
 --- a/zig/src/families/hy4_flash/engine.zig
 +++ b/zig/src/families/hy4_flash/engine.zig
 @@ -5,6 +5,9 @@ const core = @import("core");
@@ -5539,7 +6794,16 @@ index 734e627..695e09a 100644
  
  pub const Model = struct {
      gpa: std.mem.Allocator,
-@@ -114,6 +127,8 @@ pub const Model = struct {
+@@ -97,6 +110,8 @@ pub const Model = struct {
+     norm: u64,
+     head: hy4.Hc,
+     lm: Lin,
++    /// Optional per-row FP8 E4M3 copy of this rank's lm_head shard (TF_HY4_DRAFT_HEAD=1; DFly draft calls only).
++    lm_draft: wt.Fp8Row = .{},
+     weights: Bufs = .empty,
+     /// A step's buffers: blocks kept across steps, handed out from `used` (block, bytes) and taken back at reset.
+     scratch: Bufs = .empty,
+@@ -114,6 +129,8 @@ pub const Model = struct {
      pos: u64 = 0,
      /// pos[0] + 3: the indexer's selection then sees each row's own group, complete or not.
      pos3: u64 = 0,
@@ -5548,7 +6812,7 @@ index 734e627..695e09a 100644
      /// The embedding table on the device and the step's token ids (the streams start as copies of their rows).
      table: u64 = 0,
      ids: u64 = 0,
-@@ -126,6 +141,18 @@ pub const Model = struct {
+@@ -126,6 +143,18 @@ pub const Model = struct {
      /// Decode steps replayed as CUDA graphs, one a count of the full layers' 512-key chunks (null: not captured).
      graphs: []?Graph = &.{},
      use_graphs: bool = true,
@@ -5567,7 +6831,7 @@ index 734e627..695e09a 100644
      /// false: sparse layers attend densely past the recall budget too (checks the indexer against it).
      use_index: bool = true,
      /// DFly's view of the target's indexer: the last step's recalled lists for its draft layers' target layers.
-@@ -140,14 +167,137 @@ pub const Model = struct {
+@@ -140,14 +169,140 @@ pub const Model = struct {
      group: ?*const cuda.tp_group.Group = null,
      rank: usize = 0,
      world: usize = 1,
@@ -5588,6 +6852,9 @@ index 734e627..695e09a 100644
 +    roce_fast: u8 = 0,
 +    /// TF_HY4_INDEX_SPLIT (native.zig, agreed): a prompt step's DSA indexer rows split across the ranks (index.split).
 +    index_split: bool = false,
++    /// TF_HY4_DECODE_INDEX: steps under 8 rows score the DSA indexer with the 8-row tensor-core kernel too (one read of
++    /// each key tile for all rows instead of one per row; byte-identical scores, tests/test_dsa_decode_v2.cu).
++    decode_index: bool = false,
 +    /// TF_HY4_COMBINE_FIX (native.zig, agreed): prompt rows skip the one-expert combine (bf16(fma(1, y, 0)) = y, up to
 +    /// the sign of zero) and fold the shared expert's add into the routed combine (tf_hy4_combine_add, bit-exact).
 +    combine_fix: bool = false,
@@ -5710,7 +6977,7 @@ index 734e627..695e09a 100644
      }
  
      /// Every layer of `c` from `ck` onto the device; `heads` the Engram head sizes by layer id (config.json).
-@@ -155,8 +305,12 @@ pub const Model = struct {
+@@ -155,8 +310,12 @@ pub const Model = struct {
          const c = cfg.text;
          const rank = if (group) |g| g.rank else 0;
          const world = if (group) |g| g.world else 1;
@@ -5725,7 +6992,36 @@ index 734e627..695e09a 100644
          errdefer m.close();
          const l: Loader = .{ .gpa = gpa, .d = d, .ck = ck, .bufs = &m.weights, .rank = rank, .world = world, .s = s, .packer = &k.packer, .context = context };
          m.embed = (try l.tensor("model.embed_tokens.weight", .{})).bytes;
-@@ -189,8 +343,10 @@ pub const Model = struct {
+@@ -168,12 +327,22 @@ pub const Model = struct {
+         const vl = c.vocab / world;
+         const per: usize = if (lm.dtype == .bf16) 2 else 4;
+         const mine = lm.bytes[rank * vl * c.hidden * per ..][0 .. vl * c.hidden * per];
+-        m.lm = if (lm.dtype == .bf16) try l.lin(mine, vl, c.hidden) else blk: {
+-            const h = try gpa.alloc(u16, vl * c.hidden);
+-            defer gpa.free(h);
+-            for (h, 0..) |*o, j| o.* = bf16of(std.mem.bytesAsValue(f32, mine[j * 4 ..][0..4]).*);
+-            break :blk try l.lin(std.mem.sliceAsBytes(h), vl, c.hidden);
+-        };
++        {
++            const lm_bf16_owned: ?[]u16 = if (lm.dtype == .bf16) null else blk: {
++                const h = try gpa.alloc(u16, vl * c.hidden);
++                for (h, 0..) |*o, j| o.* = bf16of(std.mem.bytesAsValue(f32, mine[j * 4 ..][0..4]).*);
++                break :blk h;
++            };
++            defer if (lm_bf16_owned) |h| gpa.free(h);
++            const lm_bf16_bytes = if (lm_bf16_owned) |h| std.mem.sliceAsBytes(h) else mine;
++            if (wt.draft_head) {
++                const both = try l.linAndFp8Row(&k.k, lm_bf16_bytes, vl, c.hidden);
++                m.lm = both.lin;
++                m.lm_draft = both.fp8;
++            } else {
++                m.lm = try l.lin(lm_bf16_bytes, vl, c.hidden);
++            }
++        }
+         var engram_n: usize = 0;
+         for (0..c.layers) |i| {
+             const owner = c.engram[i] and engram_n % world == rank; // Engram tables a rank by turns
+@@ -189,8 +358,10 @@ pub const Model = struct {
          m.table = try l.up(m.embed);
          m.ids = try l.zeros(context * 4);
          m.anchor = try l.zeros(c.hidden * 2);
@@ -5738,7 +7034,7 @@ index 734e627..695e09a 100644
          const ones = try gpa.alloc(f32, context);
          defer gpa.free(ones);
          @memset(ones, 1);
-@@ -200,7 +356,24 @@ pub const Model = struct {
+@@ -200,7 +371,24 @@ pub const Model = struct {
          return m;
      }
  
@@ -5763,7 +7059,7 @@ index 734e627..695e09a 100644
          for (m.graphs) |*g| if (g.*) |*x| x.exec.deinit();
          m.gpa.free(m.graphs);
          for (m.scratch.items) |*b| b.free();
-@@ -226,9 +399,19 @@ pub const Model = struct {
+@@ -226,9 +414,19 @@ pub const Model = struct {
                  return .{ .d = m.d, .ptr = b.ptr + m.used.at, .len = n, .borrowed = true };
              }
          }
@@ -5784,7 +7080,7 @@ index 734e627..695e09a 100644
          m.used = .{ .block = m.scratch.items.len - 1, .at = len };
          return .{ .d = m.d, .ptr = b.ptr, .len = n, .borrowed = true };
      }
-@@ -244,12 +427,39 @@ pub const Model = struct {
+@@ -244,12 +442,39 @@ pub const Model = struct {
          return (try m.take(n)).ptr;
      }
  
@@ -5824,7 +7120,7 @@ index 734e627..695e09a 100644
      /// Profiling: the stream's work so far charged to part `p` (a synchronize when on).
      fn mark(m: *Model, p: usize, t: *i96) !void {
          const io = m.prof orelse return;
-@@ -275,10 +485,11 @@ pub const Model = struct {
+@@ -275,10 +500,11 @@ pub const Model = struct {
          errdefer m.tokens.shrinkRetainingCapacity(p0);
          try m.inputs(ids, p0);
          const rows = if (last) 1 else n;
@@ -5837,7 +7133,7 @@ index 734e627..695e09a 100644
          try cuda.memory.download(m.d, toks, std.mem.sliceAsBytes(out[0..rows]));
          if (logits) |full| try m.gatherLogits(rows, full);
      }
-@@ -292,41 +503,66 @@ pub const Model = struct {
+@@ -292,41 +518,80 @@ pub const Model = struct {
              const dev = try m.buf(all.len * 4);
              try g.allGather(m.s, m.local, dev, rows * vl * 4);
              try m.s.synchronize();
@@ -5847,6 +7143,17 @@ index 734e627..695e09a 100644
          for (0..m.world) |w| for (0..rows) |r| @memcpy(full[r * m.c.vocab + w * vl ..][0..vl], all[(w * rows + r) * vl ..][0..vl]);
      }
  
++    fn finishHeadIds(m: *Model, logits: u64, rows: usize, vl: usize, ids: u64) !void {
++        const pad_rows = if (m.fast_round and m.group != null and rows > 0 and (rows & 1) != 0) rows + 1 else rows;
++        const pairs = try m.buf(pad_rows * 8);
++        try m.k.k.argmaxLocal(m.s, logits, rows, vl, m.rank * vl, pairs);
++        if (m.group) |g| {
++            const all = try m.buf(m.world * pad_rows * 8);
++            try g.allGather(m.s, pairs, all, pad_rows * 8);
++            try m.k.k.argmaxPick(m.s, all, m.world, pad_rows, ids);
++        } else try m.k.k.argmaxPick(m.s, pairs, 1, rows, ids);
++    }
++
      /// The head: this rank's vocabulary slice into `local`, each row's token over all ranks into `ids`.
 +    /// With fast_round and an odd `rows` over ranks, the gather carries one padding pair (left unwritten, its
 +    /// pick ignored) and `ids` takes one more int32 after the rows: callers size it `rows + 1`.
@@ -5855,17 +7162,23 @@ index 734e627..695e09a 100644
          m.local = try m.buf(rows * vl * 4);
          try m.proj(m.lm, hn, m.c.hidden, m.local, rows);
 -        const pairs = try m.buf(rows * 8);
-+        const pad_rows = if (m.fast_round and m.group != null and rows > 0 and (rows & 1) != 0) rows + 1 else rows;
-+        const pairs = try m.buf(pad_rows * 8);
-         try m.k.k.argmaxLocal(m.s, m.local, rows, vl, m.rank * vl, pairs);
-         if (m.group) |g| {
+-        try m.k.k.argmaxLocal(m.s, m.local, rows, vl, m.rank * vl, pairs);
+-        if (m.group) |g| {
 -            const all = try m.buf(m.world * rows * 8);
 -            try g.allGather(m.s, pairs, all, rows * 8);
 -            try m.k.k.argmaxPick(m.s, all, m.world, rows, ids);
-+            const all = try m.buf(m.world * pad_rows * 8);
-+            try g.allGather(m.s, pairs, all, pad_rows * 8);
-+            try m.k.k.argmaxPick(m.s, all, m.world, pad_rows, ids);
-         } else try m.k.k.argmaxPick(m.s, pairs, 1, rows, ids);
+-        } else try m.k.k.argmaxPick(m.s, pairs, 1, rows, ids);
++        try m.finishHeadIds(m.local, rows, vl, ids);
++    }
++
++    /// Draft-only head (TF_HY4_DRAFT_HEAD=1): per-row FP8 E4M3 lm_head GEMV + the same argmax / allGather / pick path.
++    /// Falls back to `headIds` when `m.lm_draft` was not built (switch off). Target verify stays on `headIds` (BF16).
++    pub fn headIdsDraft(m: *Model, hn: u64, rows: usize, ids: u64) !void {
++        if (m.lm_draft.codes == 0) return m.headIds(hn, rows, ids);
++        const vl = m.c.vocab / m.world;
++        const logits = try m.buf(rows * vl * 4);
++        try m.k.k.fp8Head(m.s, hn, m.c.hidden, m.lm_draft.codes, m.lm_draft.scales, logits, rows, vl, m.c.hidden);
++        try m.finishHeadIds(logits, rows, vl, ids);
      }
  
      /// Row `r` of the last step's final-normed rows into `anchor` (the step's buffers are still in place).
@@ -5909,7 +7222,7 @@ index 734e627..695e09a 100644
              m.reset();
              try cuda.graph.beginCapture(m.s, .relaxed);
              const out = ctx.run(m) catch |e| {
-@@ -338,12 +574,52 @@ pub const Model = struct {
+@@ -338,12 +603,52 @@ pub const Model = struct {
              defer g.deinit();
              const exec = try g.instantiate();
              try exec.upload(m.s);
@@ -5965,7 +7278,7 @@ index 734e627..695e09a 100644
          m.used = g.used;
          return g;
      }
-@@ -356,10 +632,23 @@ pub const Model = struct {
+@@ -356,10 +661,23 @@ pub const Model = struct {
                  return .{ .d = mm.d, .ptr = p, .len = len, .borrowed = true };
              }
          }.of;
@@ -5992,7 +7305,7 @@ index 734e627..695e09a 100644
          if (m.eg.layers == 0) return;
          const hash = try m.gpa.alloc(i32, n * engram.heads);
          defer m.gpa.free(hash);
-@@ -400,16 +689,31 @@ pub const Model = struct {
+@@ -400,16 +718,31 @@ pub const Model = struct {
          m.reset();
          const c = m.c;
          const hd: usize = c.hidden;
@@ -6028,7 +7341,7 @@ index 734e627..695e09a 100644
          }
          const kept = m.used; // a layer's scratch is taken back at its end: a step holds one layer's at a time
          for (m.layers, 0..) |*L, i| {
-@@ -420,117 +724,327 @@ pub const Model = struct {
+@@ -420,117 +753,327 @@ pub const Model = struct {
              if (c.engram[i]) try m.engramAdd(if (L.engram) |*e| e else null, n);
              try m.mark(0, &t);
              stage = "attention";
@@ -6425,7 +7738,7 @@ index 734e627..695e09a 100644
          var t = t_;
          if (skip >= 0) t.experts += 1; // the other ranks' picks, planned as one more expert and skipped
          const pairs = n * per;
-@@ -538,68 +1052,156 @@ pub const Model = struct {
+@@ -538,68 +1081,156 @@ pub const Model = struct {
          const tile: usize = if (is_dec) 16 else cuda.experts.promptTile(.nvfp4);
          const items = cuda.grouped.maxItems(pairs, t.experts, tile);
          const wide = pairs > cuda.grouped.small;
@@ -6610,7 +7923,7 @@ index 734e627..695e09a 100644
      /// Engram's residual into the streams of rows p0..: each row's n-grams from the tokens before it.
 diff --git a/zig/src/families/hy4_flash/glue.zig b/zig/src/families/hy4_flash/glue.zig
 new file mode 100644
-index 0000000..c0a2863
+index 000000000..c0a286320
 --- /dev/null
 +++ b/zig/src/families/hy4_flash/glue.zig
 @@ -0,0 +1,146 @@
@@ -6761,7 +8074,7 @@ index 0000000..c0a2863
 +    }
 +}
 diff --git a/zig/src/families/hy4_flash/host_test.zig b/zig/src/families/hy4_flash/host_test.zig
-index 4d88835..f6f6550 100644
+index 4d88835c3..f6f655098 100644
 --- a/zig/src/families/hy4_flash/host_test.zig
 +++ b/zig/src/families/hy4_flash/host_test.zig
 @@ -7,6 +7,9 @@ test {
@@ -6775,10 +8088,10 @@ index 4d88835..f6f6550 100644
      _ = @import("tokenizer_test.zig");
  }
 diff --git a/zig/src/families/hy4_flash/index.zig b/zig/src/families/hy4_flash/index.zig
-index 61510a3..b310b53 100644
+index 61510a301..b24f9def0 100644
 --- a/zig/src/families/hy4_flash/index.zig
 +++ b/zig/src/families/hy4_flash/index.zig
-@@ -60,18 +60,62 @@ pub fn dsaKeys(m: *Model, ix: wt.DsaIndexer, x: u64, pos: u64, inv_freq: u64, n:
+@@ -60,18 +60,65 @@ pub fn dsaKeys(m: *Model, ix: wt.DsaIndexer, x: u64, pos: u64, inv_freq: u64, n:
      try k.put(m.s, ix.k_cache, rows, pos, n, 128);
  }
  
@@ -6818,7 +8131,9 @@ index 61510a3..b310b53 100644
 +    } else {
 +        try k.dsaScores(m.s, q, w, ix.k_cache, pos, scores, rows, nk, 1.0 / @sqrt(32.0 * 128.0));
 +    }
-+    try k.dsaSelect(m.s, scores, tok, cnt, rows, nk, pos, m.c.index_topk);
++    const sel_sb = k.dsaSelectScratchBytes(rows, nk, m.c.index_topk);
++    const sel_scratch = if (sel_sb > 0) try m.buf(sel_sb) else 0;
++    try k.dsaSelect(m.s, scores, tok, cnt, rows, nk, pos, m.c.index_topk, sel_scratch);
 +}
 +
  /// Hy4 standard DSA indexer: 32 heads, dim 128, ReLU(q.k)*w over nk keys, top-2048 into tok/cnt.
@@ -6836,7 +8151,8 @@ index 61510a3..b310b53 100644
 -    const scores = try m.buf(n * nk * 4);
 -    try k.dsaScores(m.s, q, w, ix.k_cache, pos, scores, n, nk, 1.0 / @sqrt(32.0 * 128.0));
 -    try k.dsaSelect(m.s, scores, tok, cnt, n, nk, pos, m.c.index_topk);
-+    const v2 = m.prefill_v2 != 0 and n >= 8; // the whole step's choice, so a short block scores as the step would
++    // the whole step's choice, so a short block scores as the step would; TF_HY4_DECODE_INDEX takes v2 below 8 rows too
++    const v2 = (m.prefill_v2 != 0 and n >= 8) or (m.decode_index and n >= 1);
 +    if (split(m, n)) |sp| {
 +        // x and qr are whole replicated rows here (hn; the replicated q_a and its norm): a block reads rows lo..;
 +        // m.pos_split holds pos[0] + lo (inputs() uploads it for a split step).
@@ -6854,7 +8170,7 @@ index 61510a3..b310b53 100644
  }
 diff --git a/zig/src/families/hy4_flash/moe_tp.zig b/zig/src/families/hy4_flash/moe_tp.zig
 new file mode 100644
-index 0000000..acaa327
+index 000000000..acaa32731
 --- /dev/null
 +++ b/zig/src/families/hy4_flash/moe_tp.zig
 @@ -0,0 +1,187 @@
@@ -7046,10 +8362,10 @@ index 0000000..acaa327
 +    try std.testing.expectEqual(@as(usize, 192), grid(59, 8, 6, 192));
 +}
 diff --git a/zig/src/families/hy4_flash/native.zig b/zig/src/families/hy4_flash/native.zig
-index c087165..16e6eba 100644
+index c08716543..50132014c 100644
 --- a/zig/src/families/hy4_flash/native.zig
 +++ b/zig/src/families/hy4_flash/native.zig
-@@ -5,9 +5,13 @@ const core = @import("core");
+@@ -5,9 +5,14 @@ const core = @import("core");
  const lanes = @import("lanes");
  const engine = @import("engine.zig");
  const dfly = @import("dfly.zig");
@@ -7060,10 +8376,11 @@ index c087165..16e6eba 100644
 +const splitk = @import("shared_split.zig");
 +const moetp = @import("moe_tp.zig");
 +const glue_cfg = @import("glue.zig");
++const hy4_cuda = @import("cuda.zig");
  
  pub const model_type = "hy_v4_flash";
  pub const formats: []const []const u8 = &.{ "modelopt-nvfp4", "modelopt-mixed" };
-@@ -65,11 +69,274 @@ pub fn placementWeightBytes(_: std.mem.Allocator, io: std.Io, dir: []const u8, t
+@@ -65,11 +70,307 @@ pub fn placementWeightBytes(_: std.mem.Allocator, io: std.Io, dir: []const u8, t
      return total / @max(tp, 1);
  }
  
@@ -7213,8 +8530,17 @@ index c087165..16e6eba 100644
 +const combine_fix_bit: u32 = 1 << 3;
 +const bad_seq_parallel_bit: u32 = 1 << 29;
 +const bad_combine_fix_bit: u32 = 1 << 28;
-+const prefill_bad_bits: u32 = bad_index_split_bit | bad_fast_select_bit | bad_seq_parallel_bit | bad_combine_fix_bit;
-+const prefill_known_mask: u32 = index_split_bit | fast_select_bit | seq_parallel_bit | combine_fix_bit | prefill_bad_bits;
++// TF_HY4_DECODE_INDEX (bit 4; malformed bit 27): decode steps score the DSA indexer with dsa_scores_v2.
++const decode_index_bit: u32 = 1 << 4;
++const bad_decode_index_bit: u32 = 1 << 27;
++// TF_HY4_SELECT_SPLIT (bit 5; malformed bit 26): few-row DSA top-k select splits each row across multiple CTAs.
++const select_split_bit: u32 = 1 << 5;
++const bad_select_split_bit: u32 = 1 << 26;
++// TF_HY4_DRAFT_HEAD (bit 6; malformed bit 25): DFly draft tokens use per-row FP8 E4M3 lm_head (target stays BF16).
++const draft_head_bit: u32 = 1 << 6;
++const bad_draft_head_bit: u32 = 1 << 25;
++const prefill_bad_bits: u32 = bad_index_split_bit | bad_fast_select_bit | bad_seq_parallel_bit | bad_combine_fix_bit | bad_decode_index_bit | bad_select_split_bit | bad_draft_head_bit;
++const prefill_known_mask: u32 = index_split_bit | fast_select_bit | seq_parallel_bit | combine_fix_bit | decode_index_bit | select_split_bit | draft_head_bit | prefill_bad_bits;
 +
 +/// A 0/1 gate: unset, empty or 0 off, 1 on, anything else malformed.
 +fn parseOnOff(comptime name: [:0]const u8) !bool {
@@ -7230,6 +8556,9 @@ index c087165..16e6eba 100644
 +    if ((word & bad_fast_select_bit) != 0) return error.BadFastSelectMode;
 +    if ((word & bad_seq_parallel_bit) != 0) return error.BadSeqParallelMode;
 +    if ((word & bad_combine_fix_bit) != 0) return error.BadCombineFixMode;
++    if ((word & bad_decode_index_bit) != 0) return error.BadDecodeIndexMode;
++    if ((word & bad_select_split_bit) != 0) return error.BadSelectSplitMode;
++    if ((word & bad_draft_head_bit) != 0) return error.BadDraftHeadMode;
 +}
 +
 +fn parseFastRound() !u8 {
@@ -7328,6 +8657,27 @@ index c087165..16e6eba 100644
 +    } else |_| {
 +        prefill_word |= bad_combine_fix_bit;
 +    }
++    var decode_index = false;
++    if (parseOnOff("TF_HY4_DECODE_INDEX")) |on| {
++        decode_index = on;
++        if (on) prefill_word |= decode_index_bit;
++    } else |_| {
++        prefill_word |= bad_decode_index_bit;
++    }
++    var select_split = false;
++    if (parseOnOff("TF_HY4_SELECT_SPLIT")) |on| {
++        select_split = on;
++        if (on) prefill_word |= select_split_bit;
++    } else |_| {
++        prefill_word |= bad_select_split_bit;
++    }
++    var draft_head = false;
++    if (parseOnOff("TF_HY4_DRAFT_HEAD")) |on| {
++        draft_head = on;
++        if (on) prefill_word |= draft_head_bit;
++    } else |_| {
++        prefill_word |= bad_draft_head_bit;
++    }
 +    if (world == 1) try failOnBadEnv(bad_env);
 +    if (world == 1) try failOnBadPrefillWord(prefill_word);
 +    if (world == 1 and moe_tp_bad) return error.BadMoeTpMode;
@@ -7338,7 +8688,7 @@ index c087165..16e6eba 100644
      // TF_HY4_FP8=0 keeps the projections BF16 as stored; by default they load as FP8 E4M3 (fp8.zig)
      @import("weights.zig").fp8_projections = if (core.profile.lookup("TF_HY4_FP8")) |v| !std.mem.eql(u8, v, "0") else true;
      const own = try gpa.create(Owned);
-@@ -88,26 +355,248 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+@@ -88,26 +389,279 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
      errdefer own.k.unload();
      own.group = if (world > 1) try cuda.tp_group.Group.open(ctx.d, rank, world) else null;
      errdefer if (own.group) |*g| g.close();
@@ -7470,7 +8820,7 @@ index c087165..16e6eba 100644
 +        for (all_ps, 0..) |ps_v, ps_r| {
 +            const bad = (ps_v & prefill_bad_bits) | (ps_v & ~prefill_known_mask);
 +            if (bad == 0) continue;
-+            if (rank == 0) std.log.err("hy4: rank {d} has a malformed TF_HY4_INDEX_SPLIT / FAST_SELECT / SEQ_PARALLEL / COMBINE_FIX gate (word 0x{x}); every rank stops", .{ ps_r, ps_v });
++            if (rank == 0) std.log.err("hy4: rank {d} has a malformed TF_HY4_INDEX_SPLIT / FAST_SELECT / SEQ_PARALLEL / COMBINE_FIX / DECODE_INDEX / SELECT_SPLIT / DRAFT_HEAD gate (word 0x{x}); every rank stops", .{ ps_r, ps_v });
 +            bad_ps |= bad;
 +        }
 +        try failOnBadPrefillWord(bad_ps);
@@ -7494,6 +8844,21 @@ index c087165..16e6eba 100644
 +            std.log.warn("hy4: rank {d} TF_HY4_COMBINE_FIX={d} overridden by rank 0's {d}", .{ rank, @intFromBool(combine_fix), @intFromBool(r0_cf) });
 +            combine_fix = r0_cf;
 +        }
++        const r0_di = (all_ps[0] & decode_index_bit) != 0;
++        if (r0_di != decode_index) {
++            std.log.warn("hy4: rank {d} TF_HY4_DECODE_INDEX={d} overridden by rank 0's {d}", .{ rank, @intFromBool(decode_index), @intFromBool(r0_di) });
++            decode_index = r0_di;
++        }
++        const r0_ss = (all_ps[0] & select_split_bit) != 0;
++        if (r0_ss != select_split) {
++            std.log.warn("hy4: rank {d} TF_HY4_SELECT_SPLIT={d} overridden by rank 0's {d}", .{ rank, @intFromBool(select_split), @intFromBool(r0_ss) });
++            select_split = r0_ss;
++        }
++        const r0_dh = (all_ps[0] & draft_head_bit) != 0;
++        if (r0_dh != draft_head) {
++            std.log.warn("hy4: rank {d} TF_HY4_DRAFT_HEAD={d} overridden by rank 0's {d}", .{ rank, @intFromBool(draft_head), @intFromBool(r0_dh) });
++            draft_head = r0_dh;
++        }
 +        const fast_roce_proxy = (roce_fast & 1) != 0;
 +        const fast_roce_fn: ?cuda.Function = if ((roce_fast & 2) != 0) own.k.k.roce_gather_fast_fn else null;
 +        // two ranks: sums up to 4 MiB by RoCE writes; world > 2 (TF_HY4_ROCE8=1): sums up to 512 KiB by RoCE writes, larger by NCCL
@@ -7514,11 +8879,13 @@ index c087165..16e6eba 100644
 +    }
      const group: ?*const cuda.tp_group.Group = if (own.group) |*g| g else null;
 +    own.k.k.fast_select = fast_select; // agreed (or this lone rank's): every rank selects with the same kernel
++    own.k.k.select_split = select_split; // agreed: every rank splits few-row DSA select identically
 +    if (attn_proj == .shard and rank == 0 and (group == null or group.?.fast == null))
 +        std.log.warn("hy4: TF_HY4_ATTN_PROJ=shard needs RoCE all-gathers (TF_HY4_ROCE8=1, world > 1); running it as =1", .{});
 +    const wt_mod = @import("weights.zig");
 +    wt_mod.split_mode = split_mode; // the shared and dense gate-ups load their K slices by it
 +    wt_mod.moe_tp_mode = moe_tp_mode; // routed experts load TP slices across all ranks when enabled
++    wt_mod.draft_head = draft_head and o.drafts and own.setup.n_kv > 0; // per-row FP8 E4M3 lm_head copy for DFly drafts only
 +    if (rank == 0 and std.meta.activeTag(split_mode) != .off) std.log.info("hy4: TF_HY4_SHARED_SPLIT={d} (1 auto): decode gate-up of the shared expert and dense MLP in K slices", .{splitk.pack(split_mode)});
 +    if (rank == 0 and moe_tp_mode.enabled()) std.log.info("hy4: TF_HY4_MOE_TP={s}: routed experts TP-sliced across {d} ranks", .{ moetp.label(moe_tp_mode), world });
 +    const active_drafts = draft_cfg.active_drafts;
@@ -7532,6 +8899,7 @@ index c087165..16e6eba 100644
 +    own.m.fast_round = fast_round != 0;
 +    own.m.roce_fast = roce_fast;
 +    own.m.index_split = index_split and world > 1;
++    own.m.decode_index = decode_index; // agreed: every rank scores its indexer lists with the same kernel
 +    own.m.combine_fix = combine_fix;
 +    const seq_on = own.m.enableSeqParallel(seq_parallel); // the same on every rank: the agreed gate and the config
 +    if (rank == 0 and seq_parallel and !seq_on) std.log.warn("hy4: TF_HY4_SEQ_PARALLEL=1 ignored (one rank, Engram layers or post-sum norms)", .{});
@@ -7582,8 +8950,21 @@ index c087165..16e6eba 100644
 +    if (rank == 0 and own.m.index_split) {
 +        std.log.info("hy4: TF_HY4_INDEX_SPLIT=1: prompt steps of {d}+ rows split the DSA indexer's rows across {d} ranks (NCCL all-gather)", .{ index.split_min_rows, world });
 +    }
++    if (rank == 0 and decode_index) {
++        std.log.info("hy4: TF_HY4_DECODE_INDEX=1: steps under 8 rows score the DSA indexer with the 8-row tensor-core kernel (tf_hy4_dsa_scores_v2)", .{});
++    }
++    if (rank == 0 and draft_head) {
++        if (own.m.lm_draft.codes != 0) {
++            std.log.info("hy4: TF_HY4_DRAFT_HEAD=1: DFly draft tokens use per-row FP8 E4M3 lm_head (tf_hy4_fp8_head_m1; target verify stays BF16)", .{});
++        } else {
++            std.log.warn("hy4: TF_HY4_DRAFT_HEAD=1 ignored (DFly drafter inactive)", .{});
++        }
++    }
 +    if (rank == 0 and fast_select) {
 +        std.log.info("hy4: TF_HY4_FAST_SELECT=1: DSA top-{d} select in one read of the scores (tf_hy4_dsa_select_fast)", .{own.setup.cfg.text.index_topk});
++    }
++    if (rank == 0 and select_split) {
++        std.log.info("hy4: TF_HY4_SELECT_SPLIT=1: few-row (<= {d}, nk >= {d}) DSA top-{d} select split across multiple CTAs/row", .{ hy4_cuda.Kernels.select_split_max_rows, hy4_cuda.Kernels.select_split_min_nk, own.setup.cfg.text.index_topk });
 +    }
 +    if (rank == 0 and roce_fast != 0) {
 +        std.log.info("hy4: TF_HY4_ROCE_FAST={d}:{s}{s}", .{ roce_fast, if ((roce_fast & 1) != 0) " per-rail RoCE proxy threads (cyclic peers, selective signaling, inline <=64 B)" else "", if ((roce_fast & 2) != 0) " fused RoCE gather/rank-order sums (+addb/hc_post)" else "" });
@@ -7591,7 +8972,7 @@ index c087165..16e6eba 100644
      return .{
          .backend = own.hy.backend(),
          .facts = own.hy.facts(),
-@@ -135,6 +624,24 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+@@ -135,6 +689,27 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
          error.CapturedKernels => "Hy4-flash runs on the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",
          error.BadRank => "--rank: this rank's number below --tp",
          error.NoCommId => "--tp above 1 needs NCCL_COMM_ID (rank 0's address:port) on every rank",
@@ -7611,12 +8992,15 @@ index c087165..16e6eba 100644
 +        error.BadFastSelectMode => "TF_HY4_FAST_SELECT must be 0 or 1",
 +        error.BadSeqParallelMode => "TF_HY4_SEQ_PARALLEL must be 0 or 1",
 +        error.BadCombineFixMode => "TF_HY4_COMBINE_FIX must be 0 or 1",
++        error.BadDecodeIndexMode => "TF_HY4_DECODE_INDEX must be 0 or 1",
++        error.BadSelectSplitMode => "TF_HY4_SELECT_SPLIT must be 0 or 1",
++        error.BadDraftHeadMode => "TF_HY4_DRAFT_HEAD must be 0 or 1",
 +        error.IndexSplitBuffers => "internal: a split DSA indexer step was handed lists other than the step's own",
 +        error.NoStepRows => "internal: the drafter's anchor row was asked for before any target step ran",
          else => null,
      };
  }
-@@ -142,6 +649,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+@@ -142,6 +717,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
  fn release(p: *anyopaque) void {
      const own: *Owned = @ptrCast(@alignCast(p));
      own.hy.deinit();
@@ -7625,7 +9009,7 @@ index c087165..16e6eba 100644
      own.m.close();
      own.ck.close();
 diff --git a/zig/src/families/hy4_flash/serve.zig b/zig/src/families/hy4_flash/serve.zig
-index 2ca99a4..e5846bb 100644
+index 2ca99a410..e5846bb09 100644
 --- a/zig/src/families/hy4_flash/serve.zig
 +++ b/zig/src/families/hy4_flash/serve.zig
 @@ -17,10 +17,14 @@ const ring = 1024;
@@ -8184,7 +9568,7 @@ index 2ca99a4..e5846bb 100644
  };
 diff --git a/zig/src/families/hy4_flash/shared_split.zig b/zig/src/families/hy4_flash/shared_split.zig
 new file mode 100644
-index 0000000..d1b5b54
+index 000000000..d1b5b54b1
 --- /dev/null
 +++ b/zig/src/families/hy4_flash/shared_split.zig
 @@ -0,0 +1,238 @@
@@ -8427,7 +9811,7 @@ index 0000000..d1b5b54
 +    }
 +}
 diff --git a/zig/src/families/hy4_flash/weights.zig b/zig/src/families/hy4_flash/weights.zig
-index f6743f5..c675715 100644
+index f6743f58a..05e6c1592 100644
 --- a/zig/src/families/hy4_flash/weights.zig
 +++ b/zig/src/families/hy4_flash/weights.zig
 @@ -5,6 +5,8 @@ const core = @import("core");
@@ -8439,7 +9823,13 @@ index f6743f5..c675715 100644
  
  const X = cuda.experts.Nvfp4Experts;
  const Tensor = core.checkpoint.Tensor;
-@@ -18,11 +20,13 @@ pub const Lin = cuda.qmmf.Weight;
+@@ -14,15 +16,19 @@ const sliding_theta: f64 = 1e4;
+ 
+ /// A bf16 projection in the lane matmul's layout (rows padded to 128).
+ pub const Lin = cuda.qmmf.Weight;
++/// Row-major E4M3 weight with per-row fp32 scales (TF_HY4_DRAFT_HEAD=1: draft-only lm_head).
++pub const Fp8Row = struct { codes: u64 = 0, scales: u64 = 0, n: usize = 0, k: usize = 0 };
+ /// Per head on the tensor cores for prompt passes: wk transposed [512][192] (absorb), wv [256][512] (expand).
  pub const max_heads = 64;
  pub const HeadLins = struct { wk: [max_heads]Lin = undefined, wv: [max_heads]Lin = undefined };
  pub const DsaIndexer = struct { q: Lin, hw: Lin, wk: Lin, k_norm_w: u64, k_norm_b: u64, k_cache: u64 };
@@ -8456,7 +9846,7 @@ index f6743f5..c675715 100644
  /// proj: the four key projections and the value projection as one weight, rows [k0 k1 k2 k3 v]; bias likewise.
  pub const Engram = struct { ids: []align(1) const i32, hash: u64, offsets: u64, moduli: [engram.heads]u32, mult: [engram.max_ngram]u64, table: hy4.EngramTable, row_norm: u64, proj: Lin, bias: u64, mix: hy4.EngramMix };
  pub const Layer = struct { attn: Attn, hc_attn: hy4.Hc, hc_ffn: hy4.Hc, in_norm: u64, post_norm: u64, mlp: Mlp, engram: ?Engram };
-@@ -30,6 +34,10 @@ pub const Layer = struct { attn: Attn, hc_attn: hy4.Hc, hc_ffn: hy4.Hc, in_norm:
+@@ -30,6 +36,12 @@ pub const Layer = struct { attn: Attn, hc_attn: hy4.Hc, hc_ffn: hy4.Hc, in_norm:
  /// Device buffers that live as long as the model, and the checkpoint they came from.
  /// Attention and latent projections as FP8 E4M3 at load, one scale a tensor (set before the model opens).
  pub var fp8_projections = false;
@@ -8464,10 +9854,44 @@ index f6743f5..c675715 100644
 +pub var split_mode: splitk.Mode = .off;
 +/// TF_HY4_MOE_TP (set before the model opens): TP-sliced routed experts across all ranks instead of 32 whole experts/rank.
 +pub var moe_tp_mode: moetp.Mode = .off;
++/// TF_HY4_DRAFT_HEAD (set before the model opens): also build a per-row FP8 E4M3 copy of this rank's lm_head shard for DFly drafts.
++pub var draft_head = false;
  
  pub const Loader = struct {
      gpa: std.mem.Allocator,
-@@ -128,7 +136,8 @@ pub const Loader = struct {
+@@ -63,6 +75,31 @@ pub const Loader = struct {
+         return cuda.modelopt.bf16Weight(out.ptr, n, k);
+     }
+ 
++    /// bf16 [n][k] into the lane matmul's layout AND a row-major E4M3 per-row-scaled copy (one HtoD upload).
++    pub fn linAndFp8Row(l: Loader, hk: *const hy4.Kernels, bytes: []const u8, n: usize, k: usize) !struct { lin: Lin, fp8: Fp8Row } {
++        if (bytes.len != n * k * 2) return error.UnexpectedTensor;
++        try l.bufs.ensureUnusedCapacity(l.gpa, 3);
++        var src = try cuda.DeviceBuffer.fromHost(l.d, bytes);
++        defer src.free();
++        var out = try cuda.DeviceBuffer.alloc(l.d, cuda.nvfp4.padded(n) * k * 2);
++        errdefer out.free();
++        var codes = try cuda.DeviceBuffer.alloc(l.d, n * k);
++        errdefer codes.free();
++        var scales = try cuda.DeviceBuffer.alloc(l.d, n * 4);
++        errdefer scales.free();
++        errdefer l.s.synchronize() catch {};
++        try l.packer.bf16Lane(l.s, src.ptr, out.ptr, n, k);
++        try hk.quantRowsFp8(l.s, src.ptr, codes.ptr, scales.ptr, n, k);
++        try l.s.synchronize();
++        l.bufs.appendAssumeCapacity(out);
++        l.bufs.appendAssumeCapacity(codes);
++        l.bufs.appendAssumeCapacity(scales);
++        return .{
++            .lin = cuda.modelopt.bf16Weight(out.ptr, n, k),
++            .fp8 = .{ .codes = codes.ptr, .scales = scales.ptr, .n = n, .k = k },
++        };
++    }
++
+     /// As `lin`, or with `fp8_projections` as E4M3 codes with one scale a tensor (fp8.zig).
+     pub fn linQ(l: Loader, bytes: []const u8, n: usize, k: usize) !Lin {
+         if (!fp8_projections) return l.lin(bytes, n, k);
+@@ -128,7 +165,8 @@ pub const Loader = struct {
      }
  
      /// NVFP4 SwiGLU experts e0..e0+count (or one) packed as X lays them out, cut to intermediate rows lo..lo+ni.
@@ -8477,7 +9901,7 @@ index f6743f5..c675715 100644
          const dc = try l.gpa.alloc(u8, d * ni / 2);
          defer l.gpa.free(dc);
          const dsc = try l.gpa.alloc(u8, d * ni / 16);
-@@ -149,20 +158,34 @@ pub const Loader = struct {
+@@ -149,20 +187,34 @@ pub const Loader = struct {
              inline for (.{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, m| {
                  const name = if (single) pre ++ proj ++ "." else pre ++ "{d}." ++ proj ++ ".";
                  const xa = if (single) args else args ++ .{e0 + e};
@@ -8523,7 +9947,7 @@ index f6743f5..c675715 100644
              }
              X.packGateUp(ups[e * up_len ..][0..up_len], q[0], q[1], ni, d);
              X.packOne(downs[e * down_len ..][0..down_len], q[2][0], q[2][1], d, ni);
-@@ -170,8 +193,30 @@ pub const Loader = struct {
+@@ -170,8 +222,30 @@ pub const Loader = struct {
              us[e * 2 + 1] = g[1];
              ds[e] = g[2];
          }
@@ -8554,7 +9978,7 @@ index f6743f5..c675715 100644
  };
  
  pub fn bf16of(v: f32) u16 {
-@@ -230,15 +275,29 @@ pub fn loadLayer(l: Loader, c: config.Text, i: usize, heads: [engram.heads]u32,
+@@ -230,15 +304,29 @@ pub fn loadLayer(l: Loader, c: config.Text, i: usize, heads: [engram.heads]u32,
      const di = c.dense_inter / l.world;
      const si = c.expert_inter * c.shared / l.world;
      const eo = c.experts / l.world;

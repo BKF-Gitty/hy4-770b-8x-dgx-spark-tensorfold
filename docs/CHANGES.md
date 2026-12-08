@@ -24,6 +24,7 @@ the verify-width effect described in the README; *numerics change*, results diff
 | Prefill scratch growth | The step scratch arena (`Model.take`) only walks forward through its blocks and never frees them, because captured graphs point into them. The indexer's score rows grow by one 2,048-row chunk each prompt pass, so every pass outgrew the existing blocks and stranded them: wasted memory grew with the square of the prompt length. A new block is now at least twice the largest one. | scratch after a 118K prompt: ~27 GiB -> 3.75 GiB; 128K context fits with 41 GiB free per node | bit-exact (allocation only) |
 | Drafter crash at the 2,048-token crossing | DFly's draft layers share the target's attention code. Once a draft step's keys outgrew the indexer's top-k (2,048), a draft layer took the DSA-indexed path, although it has no indexer, and read the indexer's step scratch (`shared_tok` / `shared_cnt`): the last target step's lists, since overwritten by the drafter's own buffers. The result was `CUDA_ERROR_ILLEGAL_ADDRESS` and a dead engine; any request that started under 2,048 tokens and generated past it could hit it (in practice around 2,042-2,048). Draft layers now carry a `draft` flag and attend causally over all keys instead. | no more crash; `scripts/cross2048.py` passes; draft acceptance past 2,048 unchanged | the target model's output is unchanged; drafts are verified as before |
 | Review fixes | (1) DFly graph replays no longer overwrite the target step's `hn` / `local`. (2) A malformed switch fails every rank together, not just one. (3) FP8 activation quantizer: a near-zero row max no longer makes NaN codes. (4) An FP8 activation cache keyed on a raw device pointer was removed (it could serve stale data). (5) An alignment check was added on the float4 path of `rank_sum`. | correctness | (1), (3) and (4) fix wrong results; the others change nothing measurable |
+| Drafter key-list order | `tf_hy4_dfly_tokens` builds each draft row's key list from the target's indexer snapshot. It took slots with `atomicAdd`, so the keys landed in a different order on every run, and the drafter's attention summed them in that order. It now compacts with a warp ballot and a block prefix, in snapshot order. | removes one source of run-to-run differences past 2,048 tokens (another remains; see the README) | drafts only: lossless; `tests/test_dfly_tokens.cu` (1,200/1,200; the old kernel failed 40 of 60) |
 
 ## Behind switches, in the order they were added
 
@@ -86,9 +87,10 @@ the verify-width effect described in the README; *numerics change*, results diff
 ### `TF_HY4_ATTN_PROJ=1`: small-M tensor-core attention projections
 - **What:** the attention projections for 1 to 8 rows ran through the generic qmmf lane kernel with a 16-row tile.
   New FP8 tensor-core kernels over the same FP8 weights, launched in the weight's own K slices, plus fused q/kv
-  post-norms. `=2` (`shard`) also shards the replicated q_a / kv_a projections (needs `TF_HY4_ROCE8=1`; passes
-  the harness, not trialled end to end).
-- **Effect:** about 5.5 ms/round; width-1 step 67.4 -> 62.8 ms. On the MoE-TP build: code 42.5 -> 44.2.
+  post-norms. `=2` (`shard`) also shards the replicated q_a / kv_a projections and all-gathers the results (needs
+  `TF_HY4_ROCE8=1`): every rank had read the full q_a / kv_a weights (~16 MB per layer).
+- **Effect:** about 5.5 ms/round; width-1 step 67.4 -> 62.8 ms. On the MoE-TP build: code 42.5 -> 44.2. `=2`, measured
+  together with `TF_HY4_DECODE_INDEX`, is in that section.
 - **Exactness:** **bit-exact.** All 10 bench output hashes matched with the switch on and off; the harness checks
   every output byte (`tests/test_attn_proj.cu`).
 
@@ -155,15 +157,49 @@ the verify-width effect described in the README; *numerics change*, results diff
 - **Exactness:** **bit-exact** (`tests/sp_harness.cu`: 0 mismatches; the skipped copy differs only in the sign of
   zeros, which the add erases).
 
+### `TF_HY4_DECODE_INDEX=1`: tensor-core indexer scores at decode
+- **What:** `index.zig` used the 8-row tensor-core scorer (`tf_hy4_dsa_scores_v2`) only for steps of 8+ rows.
+  Decode and verify steps (1-7 rows) ran `tf_hy4_dsa_scores`, one CTA per row, which re-reads every key for every
+  row. The switch sends steps of 1+ rows to the v2 kernel.
+- **Why:** nsys at 118K of context: the v1 scorer took 13.3 ms of an ~100 ms code round (6.2 ms for prose), the
+  largest part of the decode slowdown at depth.
+- **Effect** (with `TF_HY4_ATTN_PROJ=2`, `scripts/decab.py`): ms/round short code 73.8 -> 70.9, prose 55.1 -> 51.8;
+  at 118K, code 97.8 -> 85.7, prose 66.3 -> 62.4. The kernel alone: 719 -> 157 us at 118K keys x 7 rows.
+- **Exactness:** **bit-exact**: `tests/test_dsa_decode_v2.cu` checks every byte of the scores at 1-8 rows against
+  v1 (288 checks), and short-prompt output hashes matched.
+
+### `TF_HY4_SELECT_SPLIT=1`: few-row top-k select over many CTAs
+- **What:** at decode the top-2,048 select ran one CTA per row, so a 1-7-row step used at most 7 of 48 SMs to read
+  up to 3.3 MB of scores. The new path splits each row's keys into up to 48 chunks: per-chunk 11-bit histograms,
+  one resolve pass that picks the threshold bucket, then either a direct scatter, a small candidate extraction, or
+  two more radix passes for heavy ties. Ties are handed out by chunk and index, so the lists match the old
+  kernel's contract exactly. Used for 1-16 rows at 8K+ keys; other shapes keep `TF_HY4_FAST_SELECT`.
+- **Effect:** 121 -> 62 us per launch at 118K keys x 7 rows (Neon's analytical estimate was 5x; measured 2x). On the
+  cluster: 118K code 86.1 -> 84.4, prose 62.1 -> 59.1 ms/round; short prompts unchanged.
+- **Exactness:** **bit-exact**: `tests/test_dsa_select_split.cu` (398 checks against `tf_hy4_dsa_select_fast` and
+  a host reference, with poisoned scratch and CUDA graph replay); short-prompt output hashes matched.
+
+### `TF_HY4_DRAFT_HEAD=1`: FP8 lm_head for draft tokens only
+- **What:** at load, each rank quantizes its lm_head shard (15,104 x 6,144) to FP8 E4M3 with one scale per row
+  (+89 MiB per rank). The drafter's token proposals use it; the target's verify keeps the BF16 head.
+- **Why:** each draft step read the 186 MB BF16 shard (~0.76 ms), about 4.6 ms of a code round.
+- **Effect:** 0.758 -> 0.383 ms per call. On the cluster: short code 70.9 -> 68.0, prose 51.9 -> 50.2 ms/round; 118K
+  code 86.1 -> 81.8; acceptance unchanged within noise (code 452 -> 453 of ~880 drafts).
+- **Exactness:** **lossless**: it only changes what the drafter proposes (98.4% argmax agreement with BF16 in
+  `tests/test_draft_head.cu`, which also checks the quantizer, the GEMV against an FP64 reference, determinism and
+  graph replay).
+
 ### Rank agreement for the new switches
-The four prefill switches have their own startup agreement word (bits 0-3; bits 28-31 flag a malformed value), so
-they cannot collide with the older switches' bits, and rank 0's values win as before.
+The prefill and decode switches added from `TF_HY4_INDEX_SPLIT` on share their own startup agreement word (bits 0-6:
+`INDEX_SPLIT`, `FAST_SELECT`, `SEQ_PARALLEL`, `COMBINE_FIX`, `DECODE_INDEX`, `SELECT_SPLIT`, `DRAFT_HEAD`; bits
+25-31 flag a malformed value), so they cannot collide with the older switches' bits, and rank 0's values win as
+before.
 
 ## Tried and not included
 
 | idea | result | why not included |
 |---|---|---|
-| FP8 lm_head (`TF_HY4_HEAD_FP8`) | kernel 0.79 -> 0.39 ms (2x), round only ~1 ms faster | not lossless: greedy output changed on 3 of 10 prompts (harness argmax agreement 98.4%). Using FP8 for draft tokens only would be lossless; not done. Harness kept in `tests/test_head_fp8.cu` |
+| FP8 lm_head (`TF_HY4_HEAD_FP8`) | kernel 0.79 -> 0.39 ms (2x), round only ~1 ms faster | not lossless: greedy output changed on 3 of 10 prompts (harness argmax agreement 98.4%). Adopted later for draft tokens only, where it is lossless (`TF_HY4_DRAFT_HEAD`). Harness kept in `tests/test_head_fp8.cu` |
 | Width-1 "k=0" steps on low-confidence rounds | not adopted | a width-1 step cost 67 ms then (49.5 ms later), about 3/4 of a prose drafting round (88 ms), and that path is not CUDA-graphed |
 | Routed split-K / TP experts on the EP layout (`TF_HY4_ROUTED_SPLIT`, `TF_HY4_ROUTED_TP`) | 2.5-4 ms/round; TP variant matched MOE_TP on decode | superseded by `TF_HY4_MOE_TP` (better prefill) |
 | `TF_NVFP4_DECODE_WARPS=1` | no change (126.5 ms) | the shared gate-up was latency-bound; fixed by split-K instead |
